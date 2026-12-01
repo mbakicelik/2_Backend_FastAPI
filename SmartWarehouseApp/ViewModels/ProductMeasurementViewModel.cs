@@ -41,6 +41,18 @@ public class ProductMeasurementViewModel : BaseViewModel
     private string _topCaptureBadge = "Bekleniyor";
     private string _sideCaptureBadge = "Bekleniyor";
 
+    // Etkileşimli kutu düzeltme için son analiz verileri
+    public byte[]? LastTopRectifiedBytes { get; private set; }
+    public byte[]? LastSideRectifiedBytes { get; private set; }
+    public int LastTopRectifiedWidthPx { get; private set; }
+    public int LastTopRectifiedHeightPx { get; private set; }
+    public int LastSideRectifiedWidthPx { get; private set; }
+    public int LastSideRectifiedHeightPx { get; private set; }
+    public double LastPpmTop { get; private set; }
+    public double LastPpmSide { get; private set; }
+    public double[] LastTopBoxNorm { get; private set; } = { 0.25, 0.20, 0.75, 0.80 };
+    public double[] LastSideBoxNorm { get; private set; } = { 0.25, 0.20, 0.75, 0.80 };
+
     public ProductMeasurementViewModel(IWarehouseApiService apiService, IFileLoggerService logger) : base(logger)
     {
         _apiService = apiService;
@@ -234,6 +246,19 @@ public class ProductMeasurementViewModel : BaseViewModel
             TopVerifiedPreview = DecodeBase64Image(result.TopPreviewBase64);
             SideVerifiedPreview = DecodeBase64Image(result.SidePreviewBase64);
 
+            LastTopRectifiedBytes = TryDecodeBase64Bytes(result.TopRectifiedBase64);
+            LastSideRectifiedBytes = TryDecodeBase64Bytes(result.SideRectifiedBase64);
+            LastTopRectifiedWidthPx = result.TopRectifiedWidthPx ?? 0;
+            LastTopRectifiedHeightPx = result.TopRectifiedHeightPx ?? 0;
+            LastSideRectifiedWidthPx = result.SideRectifiedWidthPx ?? 0;
+            LastSideRectifiedHeightPx = result.SideRectifiedHeightPx ?? 0;
+            LastPpmTop = (double)result.PpmTop;
+            LastPpmSide = (double)result.PpmSide;
+            if (result.TopBoxNorm is { Count: >= 4 })
+                LastTopBoxNorm = new[] { result.TopBoxNorm[0], result.TopBoxNorm[1], result.TopBoxNorm[2], result.TopBoxNorm[3] };
+            if (result.SideBoxNorm is { Count: >= 4 })
+                LastSideBoxNorm = new[] { result.SideBoxNorm[0], result.SideBoxNorm[1], result.SideBoxNorm[2], result.SideBoxNorm[3] };
+
             var warnSuffix = result.Warnings.Count > 0 ? $"\nUyarı: {string.Join(" • ", result.Warnings)}" : "";
             MeasurementConfidenceText = $"Güven: %{Math.Round(result.Confidence * 100, 0)}  •  ArUco #{result.MarkerId} ({result.MarkerSizeMm:0} mm){warnSuffix}";
             StatusMessage = $"Ölçüm tamamlandı: {Width} × {Length} × {Height} cm ({VolumeCm3:N1} cm³)";
@@ -242,6 +267,30 @@ public class ProductMeasurementViewModel : BaseViewModel
         {
             IsBusy = false;
         }
+    }
+
+    public void ApplyManualBoxAdjustment(bool isTopView, AdjustedBoxResult adj)
+    {
+        if (isTopView)
+        {
+            LastTopBoxNorm = new[] { adj.X0, adj.Y0, adj.X1, adj.Y1 };
+            Width = adj.PrimaryCm;
+            Length = adj.SecondaryCm;
+            StatusMessage = $"Üst kutu güncellendi: {Width} × {Length} × {Height} cm ({VolumeCm3:N1} cm³)";
+        }
+        else
+        {
+            LastSideBoxNorm = new[] { adj.X0, adj.Y0, adj.X1, adj.Y1 };
+            Height = adj.PrimaryCm;
+            StatusMessage = $"Yan kutu güncellendi: {Width} × {Length} × {Height} cm ({VolumeCm3:N1} cm³)";
+        }
+    }
+
+    private static byte[]? TryDecodeBase64Bytes(string? base64)
+    {
+        if (string.IsNullOrWhiteSpace(base64)) return null;
+        try { return Convert.FromBase64String(base64); }
+        catch { return null; }
     }
 
     private async Task SaveProductAsync()

@@ -54,9 +54,15 @@ public class ProductMeasurementPage : ContentPage
         sideVerifiedImg.SetBinding(Image.SourceProperty, nameof(ProductMeasurementViewModel.SideVerifiedPreview));
 
         var verifiedGrid = UiComponents.TwoColGrid(
-            WrapPreviewBox("Üst Tespit", topVerifiedImg),
-            WrapPreviewBox("Yan Tespit", sideVerifiedImg),
+            WrapPreviewBox("Üst Tespit", topVerifiedImg, () => OpenBoxAdjustAsync(isTop: true)),
+            WrapPreviewBox("Yan Tespit", sideVerifiedImg, () => OpenBoxAdjustAsync(isTop: false)),
             spacing: 8);
+
+        var adjustTopBtn = UiComponents.OutlineButton("Üst Kutuyu Düzelt", height: 38, fontSize: 12);
+        adjustTopBtn.Clicked += async (_, _) => await OpenBoxAdjustAsync(isTop: true);
+
+        var adjustSideBtn = UiComponents.OutlineButton("Yan Kutuyu Düzelt", height: 38, fontSize: 12);
+        adjustSideBtn.Clicked += async (_, _) => await OpenBoxAdjustAsync(isTop: false);
 
         var confLabel = new Label
         {
@@ -70,8 +76,9 @@ public class ProductMeasurementPage : ContentPage
 
         var verificationCard = UiComponents.Card(
             "Ölçüm Doğrulama (Mavi: ArUco • Yeşil: Ürün)",
-            "Yeşil kutu ürünü tam sarmıyorsa arka planı sadeleştirip tekrar çekin.",
+            "Yeşil kutu yanlış yeri seçtiyse 'Kutuyu Düzelt' ile 4 köşeyi parmağınızla ürünün kenarlarına sürükleyin.",
             verifiedGrid,
+            UiComponents.TwoColGrid(adjustTopBtn, adjustSideBtn, spacing: 8),
             confLabel);
         verificationCard.SetBinding(VisualElement.IsVisibleProperty, nameof(ProductMeasurementViewModel.HasVerifiedPreviews));
 
@@ -268,7 +275,7 @@ public class ProductMeasurementPage : ContentPage
         return tile;
     }
 
-    private static Border WrapPreviewBox(string caption, Image img)
+    private static Border WrapPreviewBox(string caption, Image img, Func<System.Threading.Tasks.Task>? onTap = null)
     {
         var lbl = new Label { Text = caption, FontSize = 11, FontAttributes = FontAttributes.Bold, HorizontalTextAlignment = TextAlignment.Center };
         lbl.SetAppThemeColor(Label.TextColorProperty, UiComponents.TextMutedLight, UiComponents.TextMutedDark);
@@ -282,7 +289,43 @@ public class ProductMeasurementPage : ContentPage
         };
         box.SetAppThemeColor(VisualElement.BackgroundColorProperty, UiComponents.InputBgLight, UiComponents.InputBgDark);
         box.SetAppThemeColor(Border.StrokeProperty, UiComponents.StrokeLight, UiComponents.StrokeDark);
+
+        if (onTap != null)
+        {
+            var tap = new TapGestureRecognizer();
+            tap.Tapped += async (_, _) => await onTap();
+            box.GestureRecognizers.Add(tap);
+        }
         return box;
+    }
+
+    private async System.Threading.Tasks.Task OpenBoxAdjustAsync(bool isTop)
+    {
+        try
+        {
+            var bytes = isTop ? _vm.LastTopRectifiedBytes : _vm.LastSideRectifiedBytes;
+            var rw = isTop ? _vm.LastTopRectifiedWidthPx : _vm.LastSideRectifiedWidthPx;
+            var rh = isTop ? _vm.LastTopRectifiedHeightPx : _vm.LastSideRectifiedHeightPx;
+            var ppm = isTop ? _vm.LastPpmTop : _vm.LastPpmSide;
+            var norm = isTop ? _vm.LastTopBoxNorm : _vm.LastSideBoxNorm;
+
+            if (bytes == null || rw <= 0 || rh <= 0 || ppm <= 0)
+            {
+                _vm.StatusMessage = "Önce 'Boyutları Hesapla' ile ArUco kalibrasyonunu tamamlayın.";
+                return;
+            }
+
+            var modal = new MeasurementBoxAdjustPage(isTop, bytes, rw, rh, ppm, norm);
+            await Navigation.PushModalAsync(modal);
+            var adjusted = await modal.WaitForResultAsync();
+            if (adjusted != null)
+                _vm.ApplyManualBoxAdjustment(isTop, adjusted);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Kutu düzenleme açma hatası", ex);
+            _vm.StatusMessage = $"Kutu düzenleyici açılamadı: {ex.Message}";
+        }
     }
 
     private static Entry MakeDecimalEntry(string placeholder, string propertyName)

@@ -425,8 +425,8 @@ class DualAngleDimensionEngine:
 
         paper_area = float(np.count_nonzero(filled_paper))
         marker_box_area = float(max(1, (x1 - x0) * (y1 - y0)))
-        # Kağıt makul boyutta olmalı (kadrajın %45'inden büyükse sızma riski -> iptal)
-        if paper_area <= marker_box_area * 1.35 or paper_area > valid_area * 0.45:
+        # Yakın çekimde A4 kağıdı kadrajın %72'sine kadar çıkabilir; %72 üstünde sızma riskine karşı iptal et
+        if paper_area <= marker_box_area * 1.35 or paper_area > valid_area * 0.72:
             return excluded, False
 
         # Biraz genişleterek kağıt kenar halelerini temizle
@@ -632,8 +632,7 @@ class DualAngleDimensionEngine:
         center_y = valid_bbox[1] + valid_h / 2.0
         max_center_dist = max(1.0, math.hypot(valid_w / 2.0, valid_h / 2.0))
 
-        best_candidate: Optional[Dict[str, Any]] = None
-        best_score = -1.0
+        raw_candidates: List[Dict[str, Any]] = []
         oversized_seen = False
 
         for method_name, raw_mask in masks:
@@ -673,13 +672,11 @@ class DualAngleDimensionEngine:
                 border_touches = cls._count_border_touches(cnt, valid_bbox, border_tol)
 
                 if not is_real_world:
-                    # Düz/sentetik zemin: kesin ve geriye dönük tam uyumlu puanlama
                     border_factor = 1.0 if border_touches == 0 else (0.55 if border_touches == 1 else 0.15)
                     score = rect_area * (0.7 + 0.3 * min(1.0, fill_ratio)) * border_factor
                     if method_name == "color_diff":
                         score *= 1.05
                 else:
-                    # Gerçek kamera fotoğrafı: masa/duvar/gölge yerine merkezdeki keskin dikdörtgen kutuyu seç
                     if border_touches == 0:
                         border_factor = 1.0
                     elif border_touches == 1:
@@ -687,13 +684,15 @@ class DualAngleDimensionEngine:
                     else:
                         border_factor = 0.05
 
-                    # Kadrajın neredeyse tamamını boydan boya kaplayan şerit/masa konturlarını cezalandır
                     if wb > valid_w * 0.85 or hb > valid_h * 0.85:
                         border_factor *= 0.20
 
                     area_ratio = rect_area / valid_area
                     size_factor = math.sqrt(max(1e-5, area_ratio))
-                    if area_ratio > 0.65:
+                    # Çok küçük etiket/şerit/barkod parçalarını gerçek kutu karşısında bastır
+                    if area_ratio < 0.03:
+                        size_factor *= 0.25
+                    elif area_ratio > 0.65:
                         size_factor *= 0.35
 
                     shape_factor = (min(1.0, fill_ratio) ** 1.25) * (min(1.0, solidity) ** 1.25)
@@ -704,7 +703,7 @@ class DualAngleDimensionEngine:
                     method_bonus = {
                         "grabcut": 1.40,
                         "grabcut_tight": 1.30,
-                        "canny": 1.05,
+                        "canny": 1.00,
                         "color_diff": 0.95,
                         "otsu": 0.90,
                     }.get(method_name, 1.0)
@@ -718,9 +717,8 @@ class DualAngleDimensionEngine:
                         * method_bonus
                     )
 
-                if score > best_score:
-                    best_score = score
-                    best_candidate = {
+                raw_candidates.append(
+                    {
                         "contour": cnt,
                         "rect": rect,
                         "box_points": cv2.boxPoints(rect).astype(np.float32),
@@ -735,19 +733,46 @@ class DualAngleDimensionEngine:
                         "aspect_ratio": long_side / short_side,
                         "method": method_name,
                         "bgr_mad": round(bgr_mad, 2),
+                        "is_real_world": is_real_world,
+                        "score": float(score),
+                        "valid_area": valid_area,
                     }
+                )
 
-        if oversized_seen and best_candidate is None:
+        if oversized_seen and not raw_candidates:
             raise ValueError(
                 "Ürün konturu kadrajın %92'sinden büyük görünüyor veya arka plan ile ayrışamıyor. "
                 "Lütfen ürünü kadraja sığdırın ve mat/zıt renkli bir zemin kullanın."
             )
 
-        if best_candidate is None:
+        if not raw_candidates:
             raise ValueError(
                 "5x5 cm ArUco Marker bulundu ancak ölçülecek ürün/koli konturu tespit edilemedi. "
                 "Arka plan ile ürün arasındaki kontrast düşükse koyu/mat bir zemin kullanın."
             )
+
+        # En iyi 5 farklı konumdaki adayı (IoU < 0.72) sakla — üst-yan çapraz eşleştirme için
+        raw_candidates.sort(key=lambda c: c["score"], reverse=True)
+        top_candidates: List[Dict[str, Any]] = []
+        for cand in raw_candidates:
+            x1, y1, w1, h1 = cand["bbox"]
+            duplicate = False
+            for kept in top_candidates:
+                x2, y2, w2, h2 = kept["bbox"]
+                ix0, iy0 = max(x1, x2), max(y1, y2)
+                ix1, iy1 = min(x1 + w1, x2 + w2), min(y1 + h1, y2 + h2)
+                inter = max(0, ix1 - ix0) * max(0, iy1 - iy0)
+                union = max(1, w1 * h1 + w2 * h2 - inter)
+                if inter / union > 0.72:
+                    duplicate = True
+                    break
+            if not duplicate:
+                top_candidates.append(cand)
+            if len(top_candidates) >= 5:
+                break
+
+        best_candidate = top_candidates[0]
+        best_candidate["top_candidates"] = top_candidates
 
         if best_candidate["area"] > valid_area * 0.85:
             warnings.append("Ürün konturu kadrajın %85'inden büyük; kenar kesilmesi riski var.")
@@ -847,6 +872,48 @@ class DualAngleDimensionEngine:
         except Exception:
             return None
 
+    @staticmethod
+    def _render_clean_rectified_base64(
+        rect_bgr: np.ndarray,
+        marker_info: Dict[str, Any],
+        max_dim: int = 800,
+    ) -> Optional[str]:
+        """
+        Etkileşimli kutu düzeltme ekranı için yalnızca mavi ArUco çerçevesi işaretli
+        temiz rektifiye JPEG (base64) üretir.
+        """
+        try:
+            vis = rect_bgr.copy()
+            h, w = vis.shape[:2]
+            thickness = max(2, int(round(max(h, w) * 0.004)))
+            m_pts = np.round(marker_info["corners"]).astype(np.int32).reshape((-1, 1, 2))
+            cv2.polylines(vis, [m_pts], True, (255, 130, 30), thickness)
+
+            scale = min(1.0, max_dim / float(max(h, w)))
+            if scale < 1.0:
+                vis = cv2.resize(
+                    vis,
+                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+
+            ok, enc = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if not ok:
+                return None
+            return base64.b64encode(enc.tobytes()).decode("ascii")
+        except Exception:
+            return None
+
+    @staticmethod
+    def _bbox_to_norm(target_obj: Dict[str, Any], rect_bgr: np.ndarray) -> List[float]:
+        rh, rw = rect_bgr.shape[:2]
+        xb, yb, wb, hb = target_obj["bbox"]
+        x0 = max(0.0, min(1.0, xb / float(max(1, rw))))
+        y0 = max(0.0, min(1.0, yb / float(max(1, rh))))
+        x1 = max(x0 + 0.02, min(1.0, (xb + wb) / float(max(1, rw))))
+        y1 = max(y0 + 0.02, min(1.0, (yb + hb) / float(max(1, rh))))
+        return [round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)]
+
     def _analyze_single_view(
         self, image_bgr: np.ndarray, view_label: str, is_side_view: bool = False
     ) -> Dict[str, Any]:
@@ -883,6 +950,7 @@ class DualAngleDimensionEngine:
         return {
             "marker_info": rect_marker,
             "target_obj": target_obj,
+            "candidates": target_obj.get("top_candidates", [target_obj]),
             "ppm": ppm,
             "warnings": warnings,
             "rectified_bgr": rect_bgr,
@@ -905,6 +973,7 @@ class DualAngleDimensionEngine:
         target = view["target_obj"]
         width_cm = round((target["short_px"] / ppm) / 10.0, 2)
         length_cm = round((target["long_px"] / ppm) / 10.0, 2)
+        rh, rw = view["rectified_bgr"].shape[:2]
 
         preview_b64 = self._render_debug_preview_base64(
             view["rectified_bgr"],
@@ -912,6 +981,7 @@ class DualAngleDimensionEngine:
             target,
             f"UST: {width_cm:.1f} x {length_cm:.1f} cm [{target['method']}]",
         )
+        clean_b64 = self._render_clean_rectified_base64(view["rectified_bgr"], view["marker_info"])
 
         return {
             "width_cm": width_cm,
@@ -925,7 +995,13 @@ class DualAngleDimensionEngine:
             "method": target["method"],
             "fill_ratio": round(target["fill_ratio"], 3),
             "bgr_mad": target["bgr_mad"],
+            "is_real_world": target.get("is_real_world", False),
             "preview_base64": preview_b64,
+            "rectified_base64": clean_b64,
+            "rectified_width_px": rw,
+            "rectified_height_px": rh,
+            "box_norm": self._bbox_to_norm(target, view["rectified_bgr"]),
+            "_view": view,
         }
 
     def analyze_side_view(self, side_image_bgr: np.ndarray) -> Dict[str, Any]:
@@ -941,6 +1017,7 @@ class DualAngleDimensionEngine:
 
         height_cm = round((vert_px / ppm) / 10.0, 2)
         side_horiz_cm = round((horiz_px / ppm) / 10.0, 2)
+        rh, rw = view["rectified_bgr"].shape[:2]
 
         preview_b64 = self._render_debug_preview_base64(
             view["rectified_bgr"],
@@ -948,6 +1025,7 @@ class DualAngleDimensionEngine:
             target,
             f"YAN: H={height_cm:.1f} cm, Yatay={side_horiz_cm:.1f} cm [{target['method']}]",
         )
+        clean_b64 = self._render_clean_rectified_base64(view["rectified_bgr"], view["marker_info"])
 
         return {
             "height_cm": height_cm,
@@ -960,7 +1038,13 @@ class DualAngleDimensionEngine:
             "method": target["method"],
             "fill_ratio": round(target["fill_ratio"], 3),
             "bgr_mad": target["bgr_mad"],
+            "is_real_world": target.get("is_real_world", False),
             "preview_base64": preview_b64,
+            "rectified_base64": clean_b64,
+            "rectified_width_px": rw,
+            "rectified_height_px": rh,
+            "box_norm": self._bbox_to_norm(target, view["rectified_bgr"]),
+            "_view": view,
         }
 
     def measure_dual_angle(
@@ -968,20 +1052,74 @@ class DualAngleDimensionEngine:
     ) -> Dict[str, Any]:
         """
         Üst (Kuşbakışı) ve Yan (Profil) görselleri homografi + ArUco referansıyla
-        birleştirir, makul sınırları ve üst-yan tutarlılığını doğrular.
+        birleştirir; gerçek fotoğraflarda üst-yan çoklu aday çapraz doğrulamasıyla
+        tutarlı ürün çiftini seçer.
         """
         top_res = self.analyze_top_view(top_image_bgr)
         side_res = self.analyze_side_view(side_image_bgr)
 
-        width = top_res["width_cm"]
-        length = top_res["length_cm"]
-        height = side_res["height_cm"]
+        top_view = top_res["_view"]
+        side_view = side_res["_view"]
+        ppm_top = float(top_view["ppm"])
+        ppm_side = float(side_view["ppm"])
+
+        chosen_top = top_view["target_obj"]
+        chosen_side = side_view["target_obj"]
+
+        # Gerçek dünya çekimlerinde üst-yan Top-5 adaylarını çapraz eşleştirerek
+        # yanlış etiket/arka plan eşleşmelerini ele
+        if top_res["is_real_world"] or side_res["is_real_world"]:
+            top_cands = top_view.get("candidates", [chosen_top])
+            side_cands = side_view.get("candidates", [chosen_side])
+            best_pair_score = -1.0
+            for tc in top_cands:
+                tw_cm = (tc["short_px"] / ppm_top) / 10.0
+                tl_cm = (tc["long_px"] / ppm_top) / 10.0
+                if tw_cm < MIN_VALID_DIM_CM or tl_cm > MAX_VALID_DIM_CM:
+                    continue
+                for sc in side_cands:
+                    sv_px, sh_px = self._split_rect_vertical_horizontal(sc)
+                    sh_cm = (sv_px / ppm_side) / 10.0
+                    s_horiz_cm = (sh_px / ppm_side) / 10.0
+                    if sh_cm < MIN_VALID_DIM_CM or sh_cm > MAX_VALID_DIM_CM:
+                        continue
+                    rel_diff = min(
+                        abs(s_horiz_cm - tl_cm) / max(tl_cm, 1e-6),
+                        abs(s_horiz_cm - tw_cm) / max(tw_cm, 1e-6),
+                    )
+                    consistency_bonus = 1.0 / (1.0 + 3.0 * rel_diff)
+                    pair_score = (tc["score"] * sc["score"]) * (0.25 + 0.75 * consistency_bonus)
+                    if pair_score > best_pair_score:
+                        best_pair_score = pair_score
+                        chosen_top = tc
+                        chosen_side = sc
+
+        width = round((chosen_top["short_px"] / ppm_top) / 10.0, 2)
+        length = round((chosen_top["long_px"] / ppm_top) / 10.0, 2)
+        sv_px, sh_px = self._split_rect_vertical_horizontal(chosen_side)
+        height = round((sv_px / ppm_side) / 10.0, 2)
+        side_horiz = round((sh_px / ppm_side) / 10.0, 2)
+
+        top_preview = self._render_debug_preview_base64(
+            top_view["rectified_bgr"],
+            top_view["marker_info"],
+            chosen_top,
+            f"UST: {width:.1f} x {length:.1f} cm [{chosen_top['method']}]",
+        )
+        side_preview = self._render_debug_preview_base64(
+            side_view["rectified_bgr"],
+            side_view["marker_info"],
+            chosen_side,
+            f"YAN: H={height:.1f} cm, Yatay={side_horiz:.1f} cm [{chosen_side['method']}]",
+        )
+        top_box_norm = self._bbox_to_norm(chosen_top, top_view["rectified_bgr"])
+        side_box_norm = self._bbox_to_norm(chosen_side, side_view["rectified_bgr"])
 
         for dim_name, dim_val in (("Genişlik", width), ("Uzunluk", length), ("Yükseklik", height)):
             if dim_val < MIN_VALID_DIM_CM or dim_val > MAX_VALID_DIM_CM:
                 logger.warning(
                     "Ölçüm sınır dışı reddedildi: %s=%.2f cm (W=%.2f, L=%.2f, H=%.2f, top=%s, side=%s)",
-                    dim_name, dim_val, width, length, height, top_res["method"], side_res["method"],
+                    dim_name, dim_val, width, length, height, chosen_top["method"], chosen_side["method"],
                 )
                 raise ValueError(
                     f"Ölçülen {dim_name} ({dim_val} cm) makul sınırlar ({MIN_VALID_DIM_CM}-{MAX_VALID_DIM_CM} cm) "
@@ -992,7 +1130,6 @@ class DualAngleDimensionEngine:
         warnings.extend(top_res["warnings"])
         warnings.extend(side_res["warnings"])
 
-        side_horiz = side_res["side_horizontal_cm"]
         diff_len = abs(side_horiz - length) / max(length, 1e-6)
         diff_wid = abs(side_horiz - width) / max(width, 1e-6)
         min_rel_diff = min(diff_len, diff_wid)
@@ -1021,14 +1158,14 @@ class DualAngleDimensionEngine:
             height,
             volume_cm3,
             confidence,
-            top_res["method"],
+            chosen_top["method"],
             top_res["ppm_horizontal"],
-            top_res["bgr_mad"],
-            top_res["fill_ratio"],
-            side_res["method"],
+            chosen_top["bgr_mad"],
+            chosen_top["fill_ratio"],
+            chosen_side["method"],
             side_res["ppm_vertical"],
-            side_res["bgr_mad"],
-            side_res["fill_ratio"],
+            chosen_side["bgr_mad"],
+            chosen_side["fill_ratio"],
             side_horiz,
             len(warnings),
         )
@@ -1047,8 +1184,16 @@ class DualAngleDimensionEngine:
             "ppm_side": side_res["ppm_vertical"],
             "confidence": confidence,
             "warnings": warnings,
-            "top_preview_base64": top_res["preview_base64"],
-            "side_preview_base64": side_res["preview_base64"],
+            "top_preview_base64": top_preview,
+            "side_preview_base64": side_preview,
+            "top_rectified_base64": top_res["rectified_base64"],
+            "side_rectified_base64": side_res["rectified_base64"],
+            "top_rectified_width_px": top_res["rectified_width_px"],
+            "top_rectified_height_px": top_res["rectified_height_px"],
+            "side_rectified_width_px": side_res["rectified_width_px"],
+            "side_rectified_height_px": side_res["rectified_height_px"],
+            "top_box_norm": top_box_norm,
+            "side_box_norm": side_box_norm,
             "calibration_metrics": {
                 "reference_type": f"ARUCO_DICT_5X5_50 ({self.marker_size_mm:.1f} x {self.marker_size_mm:.1f} mm)",
                 "marker_size_mm": self.marker_size_mm,
@@ -1056,8 +1201,8 @@ class DualAngleDimensionEngine:
                 "ppm_side_mm": side_res["ppm_vertical"],
                 "side_horizontal_cm": side_horiz,
                 "cross_check_diff_pct": round(min_rel_diff * 100.0, 2),
-                "top_segmentation_method": top_res["method"],
-                "side_segmentation_method": side_res["method"],
+                "top_segmentation_method": chosen_top["method"],
+                "side_segmentation_method": chosen_side["method"],
                 "coplanarity_rule": "Ust cekimde marker urunun ust yuzeyiyle ayni duzlemde olmalidir.",
             },
         }

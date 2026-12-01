@@ -61,6 +61,30 @@ public class DualAngleMeasureResponseDto
 
     [JsonPropertyName("side_preview_base64")]
     public string? SidePreviewBase64 { get; set; }
+
+    [JsonPropertyName("top_rectified_base64")]
+    public string? TopRectifiedBase64 { get; set; }
+
+    [JsonPropertyName("side_rectified_base64")]
+    public string? SideRectifiedBase64 { get; set; }
+
+    [JsonPropertyName("top_rectified_width_px")]
+    public int? TopRectifiedWidthPx { get; set; }
+
+    [JsonPropertyName("top_rectified_height_px")]
+    public int? TopRectifiedHeightPx { get; set; }
+
+    [JsonPropertyName("side_rectified_width_px")]
+    public int? SideRectifiedWidthPx { get; set; }
+
+    [JsonPropertyName("side_rectified_height_px")]
+    public int? SideRectifiedHeightPx { get; set; }
+
+    [JsonPropertyName("top_box_norm")]
+    public List<double>? TopBoxNorm { get; set; }
+
+    [JsonPropertyName("side_box_norm")]
+    public List<double>? SideBoxNorm { get; set; }
 }
 
 public class ScanCodeResponseDto

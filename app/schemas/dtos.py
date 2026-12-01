@@ -36,6 +36,14 @@ class DualAngleMeasureResponse(AppBaseModel):
     calibration_metrics: Dict[str, Any] = Field(default_factory=dict, description="Ayrıntılı kalibrasyon metrikleri")
     top_preview_base64: Optional[str] = Field(None, description="Üst görsel ölçüm doğrulama önizlemesi (JPEG base64)")
     side_preview_base64: Optional[str] = Field(None, description="Yan görsel ölçüm doğrulama önizlemesi (JPEG base64)")
+    top_rectified_base64: Optional[str] = Field(None, description="Temiz rektifiye üst görsel (etkileşimli kutu düzeltme için)")
+    side_rectified_base64: Optional[str] = Field(None, description="Temiz rektifiye yan görsel (etkileşimli kutu düzeltme için)")
+    top_rectified_width_px: Optional[int] = Field(None, description="Rektifiye üst görsel genişliği (px)")
+    top_rectified_height_px: Optional[int] = Field(None, description="Rektifiye üst görsel yüksekliği (px)")
+    side_rectified_width_px: Optional[int] = Field(None, description="Rektifiye yan görsel genişliği (px)")
+    side_rectified_height_px: Optional[int] = Field(None, description="Rektifiye yan görsel yüksekliği (px)")
+    top_box_norm: Optional[List[float]] = Field(None, description="Üst görseldeki ürün kutusu [x0, y0, x1, y1] (0..1)")
+    side_box_norm: Optional[List[float]] = Field(None, description="Yan görseldeki ürün kutusu [x0, y0, x1, y1] (0..1)")
 
 
 class ScanCodeResponse(AppBaseModel):
