@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Veritabanı ve üretilen geçici çıktılar (P1-1)
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+uretilen_kodlar/
+
+# .NET MAUI / Visual Studio
+.vs/
+bin/
+obj/
+*.user
+*.suo
+*.log

@@ -1,0 +1,101 @@
+"""Pydantic DTO Şemaları (v1 ve v2 ConfigDict uyumlu, geriye dönük uyumlu sözleşme)."""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel, Field
+
+try:
+    from pydantic import ConfigDict  # Pydantic v2
+
+    class AppBaseModel(BaseModel):
+        model_config = ConfigDict(from_attributes=True)
+except ImportError:  # Pydantic v1
+
+    class AppBaseModel(BaseModel):
+        class Config:
+            orm_mode = True
+
+
+class DualAngleMeasureResponse(AppBaseModel):
+    # Mevcut alanlar (geriye dönük uyumlu)
+    width: float = Field(..., description="Ürün/Koli Genişliği (cm)")
+    length: float = Field(..., description="Ürün/Koli Uzunluğu (cm)")
+    height: float = Field(..., description="Ürün/Koli Yüksekliği (cm)")
+    volume_cm3: float = Field(..., description="Hesaplanan Hacim (cm3)")
+    detected_barcode: Optional[str] = Field(None, description="Üst açıdan okunan EAN-13 barkodu")
+    # P0-2 & P0-3 yeni güvenilirlik ve kalibrasyon alanları
+    marker_detected: bool = Field(True, description="ArUco marker doğrulandı mı?")
+    marker_id: int = Field(0, description="Tespit edilen ArUco marker ID")
+    aruco_marker_id: int = Field(0, description="Geriye dönük uyumlu ArUco marker ID")
+    marker_size_mm: float = Field(50.0, description="Hesaplamada kullanılan fiziksel marker boyutu (mm)")
+    ppm_top: float = Field(..., description="Üst görsel piksel/mm katsayısı")
+    ppm_side: float = Field(..., description="Yan görsel piksel/mm katsayısı")
+    confidence: float = Field(..., ge=0.0, le=1.0, description="Ölçüm güven skoru (0-1)")
+    warnings: List[str] = Field(default_factory=list, description="Ölçüm kalite uyarıları")
+    calibration_metrics: Dict[str, Any] = Field(default_factory=dict, description="Ayrıntılı kalibrasyon metrikleri")
+
+
+class ScanCodeResponse(AppBaseModel):
+    detected_code: Optional[str] = Field(None, description="Okunan EAN-13 Barkodu veya Koli QR Kodu")
+    code_type: Optional[str] = Field(None, description="EAN13, BOX_QR veya QR")
+    decoder_used: Optional[str] = Field(None, description="Kodu çözen motor (pyzbar, opencv_qr, opencv_barcode, internal_scanline)")
+
+
+class ProductCreateRequest(AppBaseModel):
+    product_code: str = Field(..., min_length=1, max_length=50)
+    product_name: str = Field(..., min_length=1, max_length=150)
+    ean13: Optional[str] = Field(None, description="Boş bırakılırsa sistem 200-299 dahili önekli EAN-13 üretir")
+    width: float = Field(..., gt=0, le=300)
+    length: float = Field(..., gt=0, le=300)
+    height: float = Field(..., gt=0, le=300)
+    weight: Optional[float] = Field(None, ge=0)
+    is_weight_constraint_active: bool = Field(True)
+
+
+class ProductUpdateRequest(AppBaseModel):
+    product_name: Optional[str] = Field(None, min_length=1, max_length=150)
+    width: Optional[float] = Field(None, gt=0, le=300)
+    length: Optional[float] = Field(None, gt=0, le=300)
+    height: Optional[float] = Field(None, gt=0, le=300)
+    weight: Optional[float] = Field(None, ge=0)
+    is_active: Optional[bool] = Field(None)
+
+
+class BoxTypeCreateRequest(AppBaseModel):
+    type_code: str = Field(..., min_length=1, max_length=50)
+    type_name: str = Field(..., min_length=1, max_length=100)
+    width: float = Field(..., gt=0, le=500)
+    length: float = Field(..., gt=0, le=500)
+    height: float = Field(..., gt=0, le=500)
+    max_weight_capacity: Optional[float] = Field(None, gt=0)
+    is_active: bool = Field(True)
+
+
+class BoxTypeUpdateRequest(AppBaseModel):
+    type_name: Optional[str] = Field(None, min_length=1, max_length=100)
+    width: Optional[float] = Field(None, gt=0, le=500)
+    length: Optional[float] = Field(None, gt=0, le=500)
+    height: Optional[float] = Field(None, gt=0, le=500)
+    max_weight_capacity: Optional[float] = Field(None, gt=0)
+    is_active: Optional[bool] = Field(None)
+
+
+class StartBoxRequest(AppBaseModel):
+    box_type_id: int = Field(..., gt=0)
+
+
+class AddBoxItemRequest(AppBaseModel):
+    ean13: str = Field(..., min_length=13, max_length=13)
+    quantity: int = Field(..., gt=0)
+    is_weight_constraint_active: bool = Field(
+        True,
+        description="Geriye dönük uyumluluk için tutulur; sunucu politikası (ENFORCE_WEIGHT_CONSTRAINT=true) ağırlık sınırını zorunlu kılar.",
+    )
+
+
+class RemoveBoxItemRequest(AppBaseModel):
+    ean13: str = Field(..., min_length=13, max_length=13)
+    quantity_to_remove: Optional[int] = Field(
+        None, gt=0, description="None verilirse ürün koliden tamamen kaldırılır"
+    )

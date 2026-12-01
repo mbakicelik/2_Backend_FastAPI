@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="AppTitle" xml:space="preserve"><value>Akıllı Depo ve Koli Sistemi</value></data>
+  <data name="TabMeasurement" xml:space="preserve"><value>Ürün Ölçüm</value></data>
+  <data name="TabBoxTypes" xml:space="preserve"><value>Koli Tipleri</value></data>
+  <data name="TabPacking" xml:space="preserve"><value>Paketleme</value></data>
+  <data name="TabInquiry" xml:space="preserve"><value>Sorgula</value></data>
+  <data name="TabSettings" xml:space="preserve"><value>Sunucu Ayarları</value></data>
+  <data name="BtnTestConnection" xml:space="preserve"><value>Bağlantıyı Test Et</value></data>
+  <data name="BtnSaveSettings" xml:space="preserve"><value>Ayarları Kaydet</value></data>
+  <data name="ErrUnexpected" xml:space="preserve"><value>Beklenmeyen bir hata oluştu</value></data>
+</root>
