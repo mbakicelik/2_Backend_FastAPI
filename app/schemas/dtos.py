@@ -34,6 +34,8 @@ class DualAngleMeasureResponse(AppBaseModel):
     confidence: float = Field(..., ge=0.0, le=1.0, description="Ölçüm güven skoru (0-1)")
     warnings: List[str] = Field(default_factory=list, description="Ölçüm kalite uyarıları")
     calibration_metrics: Dict[str, Any] = Field(default_factory=dict, description="Ayrıntılı kalibrasyon metrikleri")
+    top_preview_base64: Optional[str] = Field(None, description="Üst görsel ölçüm doğrulama önizlemesi (JPEG base64)")
+    side_preview_base64: Optional[str] = Field(None, description="Yan görsel ölçüm doğrulama önizlemesi (JPEG base64)")
 
 
 class ScanCodeResponse(AppBaseModel):

@@ -55,6 +55,12 @@ public class DualAngleMeasureResponseDto
 
     [JsonPropertyName("warnings")]
     public List<string> Warnings { get; set; } = new();
+
+    [JsonPropertyName("top_preview_base64")]
+    public string? TopPreviewBase64 { get; set; }
+
+    [JsonPropertyName("side_preview_base64")]
+    public string? SidePreviewBase64 { get; set; }
 }
 
 public class ScanCodeResponseDto

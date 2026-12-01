@@ -13,40 +13,84 @@ public class SettingsPage : ContentPage
     {
         BindingContext = viewModel;
         Title = "Ayarlar";
+        UiComponents.ApplyPageTheme(this);
 
-        var urlEntry = new Entry { Placeholder = "Örn: http://192.168.1.50:8000 veya https://depo.sirket.com", Keyboard = Keyboard.Url };
+        var urlEntry = new Entry
+        {
+            Placeholder = "http://127.0.0.1:8000 veya http://192.168.1.50:8000",
+            Keyboard = Keyboard.Url
+        };
         urlEntry.SetBinding(Entry.TextProperty, nameof(SettingsViewModel.ApiBaseUrl));
         SemanticProperties.SetDescription(urlEntry, "Backend API sunucu adresi");
 
-        var keyEntry = new Entry { Placeholder = "API Anahtarı (sunucuda tanımlıysa)", IsPassword = true };
+        var keyEntry = new Entry
+        {
+            Placeholder = "Sunucuda tanımlıysa giriniz (opsiyonel)",
+            IsPassword = true
+        };
         keyEntry.SetBinding(Entry.TextProperty, nameof(SettingsViewModel.ApiKey));
         SemanticProperties.SetDescription(keyEntry, "İsteğe bağlı X-API-Key güvenlik anahtarı");
 
-        var saveBtn = new Button { Text = "Ayarları Kaydet", Command = viewModel.SaveSettingsCommand, BackgroundColor = Color.FromArgb("#1E3A5F"), TextColor = Colors.White };
-        var testBtn = new Button { Text = "Bağlantıyı Test Et (GET /health)", Command = viewModel.TestConnectionCommand, BackgroundColor = Color.FromArgb("#047857"), TextColor = Colors.White, FontAttributes = FontAttributes.Bold };
+        var saveBtn = UiComponents.StyledButton("Ayarları Kaydet", UiComponents.BrandPrimary, height: 44, fontSize: 13);
+        saveBtn.Command = viewModel.SaveSettingsCommand;
 
-        var testResultLbl = new Label { FontSize = 13, TextColor = Color.FromArgb("#0F766E") };
+        var testBtn = UiComponents.StyledButton("Bağlantıyı Test Et", UiComponents.Emerald, height: 44, fontSize: 13);
+        testBtn.Command = viewModel.TestConnectionCommand;
+
+        var tipLbl = new Label
+        {
+            Text = "İpucu: USB kablosu (adb reverse) ile test ederken http://127.0.0.1:8000, Wi-Fi üzerinden bilgisayarınızın yerel IP adresini girin.",
+            FontSize = 12,
+            LineBreakMode = LineBreakMode.WordWrap
+        };
+        tipLbl.SetAppThemeColor(Label.TextColorProperty, UiComponents.TextMutedLight, UiComponents.TextMutedDark);
+
+        var connCard = UiComponents.Card(
+            "Backend Sunucu Bağlantısı",
+            null,
+            UiComponents.LabeledField("Sunucu Adresi (URL)", urlEntry),
+            UiComponents.LabeledField("API Anahtarı (Opsiyonel)", keyEntry),
+            UiComponents.TwoColGrid(saveBtn, testBtn, spacing: 8),
+            tipLbl);
+
+        var testResultLbl = new Label
+        {
+            FontSize = 13,
+            FontAttributes = FontAttributes.Bold,
+            TextColor = UiComponents.Emerald,
+            LineBreakMode = LineBreakMode.WordWrap
+        };
         testResultLbl.SetBinding(Label.TextProperty, nameof(SettingsViewModel.ConnectionTestResult));
 
-        var statusLbl = new Label { FontSize = 13 };
-        statusLbl.SetBinding(Label.TextProperty, nameof(SettingsViewModel.StatusMessage));
-
-        var logPathLbl = new Label { FontSize = 11, TextColor = Colors.Gray };
+        var logPathLbl = new Label
+        {
+            FontSize = 11,
+            LineBreakMode = LineBreakMode.WordWrap
+        };
+        logPathLbl.SetAppThemeColor(Label.TextColorProperty, UiComponents.TextMutedLight, UiComponents.TextMutedDark);
         logPathLbl.SetBinding(Label.TextProperty, nameof(SettingsViewModel.LogFilePath), stringFormat: "Günlük dosyası: {0}");
+
+        var diagCard = UiComponents.Card(
+            "Bağlantı & Tanılama",
+            null,
+            testResultLbl,
+            logPathLbl);
 
         Content = new ScrollView
         {
             Content = new VerticalStackLayout
             {
-                Padding = 16,
+                Padding = new Thickness(14, 12, 14, 24),
                 Spacing = 12,
                 Children =
                 {
-                    new Label { Text = "Sunucu ve Bağlantı Ayarları", FontSize = 18, FontAttributes = FontAttributes.Bold },
-                    new Label { Text = "Fiziksel Android/iOS cihazlarda backend bilgisayarınızla aynı Wi-Fi ağındaki LAN IP adresini (veya üretimde HTTPS adresini) giriniz.", FontSize = 12, TextColor = Colors.DarkSlateGray },
-                    new Label { Text = "Backend Sunucu Adresi" }, urlEntry,
-                    new Label { Text = "API Anahtarı (Opsiyonel)" }, keyEntry,
-                    saveBtn, testBtn, testResultLbl, statusLbl, logPathLbl
+                    UiComponents.HeroHeader(
+                        "SİSTEM YAPILANDIRMASI",
+                        "Sunucu ve Bağlantı Ayarları",
+                        "FastAPI arka uç adresini ve güvenlik anahtarını yapılandırın."),
+                    UiComponents.StatusBanner(nameof(SettingsViewModel.StatusMessage), nameof(SettingsViewModel.IsBusy)),
+                    connCard,
+                    diagCard
                 }
             }
         };

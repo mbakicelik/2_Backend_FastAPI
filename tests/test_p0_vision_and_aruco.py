@@ -207,6 +207,70 @@ class TestP0VisionAndAruco(unittest.TestCase):
             self.assertLessEqual(abs(res["length"] - l_cm) / l_cm, 0.02)
             self.assertLessEqual(abs(res["height"] - h_cm) / h_cm, 0.02)
 
+    def test_v2_real_world_a4_paper_gradient_table_and_30x20x30_box(self):
+        """Gerçek dünya simülasyonu: A4 kağıda basılı 50mm ArUco + ışık gradyanlı ahşap masa + 30x20x30 cm koli."""
+        import base64
+
+        ppm = 2.0  # 10 cm = 200 px, 30 cm = 600 px, 50 mm = 100 px
+        w_cm, l_cm, h_cm = 20.0, 30.0, 30.0
+
+        # Işık gradyanlı ve hafif dokulu ahşap masa arka planı (üst çekim)
+        th, tw = 1100, 1500
+        yy, xx = np.mgrid[0:th, 0:tw].astype(np.float32)
+        vignette = 1.0 - 0.25 * (((xx - tw / 2) / (tw / 2)) ** 2 + ((yy - th / 2) / (th / 2)) ** 2)
+        rng = np.random.default_rng(42)
+        noise = rng.normal(0, 6.0, (th, tw, 3)).astype(np.float32)
+        top = np.clip(np.stack([70 * vignette, 100 * vignette, 135 * vignette], axis=-1) + noise, 0, 255).astype(np.uint8)
+
+        # Sol tarafa büyük A4 benzeri beyaz kağıt + ortasında 50mm ArUco + altında metin çizgisi
+        a4_w, a4_h = int(21.0 * 10 * ppm), int(29.7 * 10 * ppm)
+        ax0, ay0 = 60, 120
+        top[ay0 : ay0 + a4_h, ax0 : ax0 + a4_w] = (238, 240, 242)
+        marker_px = int(round(50.0 * ppm))
+        aruco = BarcodeAndQRService.render_aruco_marker_bgr(0, marker_px)
+        mx, my = ax0 + 100, ay0 + 120
+        top[my : my + marker_px, mx : mx + marker_px] = aruco
+        # A4 kağıttaki 100mm cetvel / metin çizgisi simülasyonu
+        cv2.line(top, (ax0 + 60, ay0 + 360), (ax0 + 260, ay0 + 360), (20, 20, 20), 3)
+
+        # Sağ tarafa 30x20 cm karton koli (hafif gölgeyle)
+        bw, bl = int(round(w_cm * 10 * ppm)), int(round(l_cm * 10 * ppm))
+        bx0, by0 = 620, 220
+        # Yumuşak gölge
+        top[by0 + 15 : by0 + bw + 25, bx0 + 15 : bx0 + bl + 25] = (
+            top[by0 + 15 : by0 + bw + 25, bx0 + 15 : bx0 + bl + 25] * 0.72
+        ).astype(np.uint8)
+        top[by0 : by0 + bw, bx0 : bx0 + bl] = (145, 175, 205)
+
+        # Yan profil çekimi: üstte açık duvar + altta koyu masa + 90 derece döndürülmüş ArUco + 30x30 profil
+        sh, sw = 1100, 1500
+        side = np.zeros((sh, sw, 3), dtype=np.uint8)
+        gy = 860
+        side[:gy, :] = (210, 215, 220)  # duvar
+        side[gy:, :] = (75, 95, 120)    # masa
+        side = np.clip(side.astype(np.float32) + rng.normal(0, 5.0, (sh, sw, 3)), 0, 255).astype(np.uint8)
+
+        # 90 derece döndürülmüş ArUco (dik kart üzerinde)
+        aruco_rot90 = cv2.rotate(aruco, cv2.ROTATE_90_CLOCKWISE)
+        q = 22
+        aruco_card = cv2.copyMakeBorder(aruco_rot90, q, q, q, q, cv2.BORDER_CONSTANT, value=(245, 245, 245))
+        ch, cw = aruco_card.shape[:2]
+        side[gy - ch : gy, 140 : 140 + cw] = aruco_card
+
+        # 30 cm genişlik x 30 cm yükseklik kutu (duvarla kontrastlı koyu karton)
+        ph = int(round(h_cm * 10 * ppm))
+        side[gy - ph : gy, 580 : 580 + bl] = (90, 118, 152)
+
+        res = self.engine.measure_dual_angle(top, side)
+        self.assertLessEqual(abs(res["width"] - w_cm) / w_cm, 0.08, f"width={res['width']} expected={w_cm}")
+        self.assertLessEqual(abs(res["length"] - l_cm) / l_cm, 0.08, f"length={res['length']} expected={l_cm}")
+        self.assertLessEqual(abs(res["height"] - h_cm) / h_cm, 0.08, f"height={res['height']} expected={h_cm}")
+        self.assertIsNotNone(res.get("top_preview_base64"))
+        self.assertIsNotNone(res.get("side_preview_base64"))
+        # Önizleme geçerli JPEG olmalı
+        top_jpg = base64.b64decode(res["top_preview_base64"])
+        self.assertTrue(top_jpg.startswith(b"\xff\xd8"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,17 +43,12 @@ public class BoxTypeManagementViewModel : BaseViewModel
 
     private void RecalcVol() => MaxVolumeCm3 = Math.Round(_width * _length * _height, 2);
 
-    private async Task MeasureBoxViaCameraAsync()
+    public async Task MeasureBoxFromImagesAsync(CapturedImageResult top, CapturedImageResult side)
     {
-        var top = await CameraMediaHelper.CaptureFromCameraAsync("Koli Üst Görseli (5x5 cm ArUco)", Logger);
-        if (!top.IsSuccess) { StatusMessage = top.ErrorMessage ?? "Üst görsel alınamadı."; return; }
-
-        var side = await CameraMediaHelper.CaptureFromCameraAsync("Koli Yan Görseli (5x5 cm ArUco)", Logger);
-        if (!side.IsSuccess) { StatusMessage = side.ErrorMessage ?? "Yan görsel alınamadı."; return; }
-
         try
         {
             IsBusy = true;
+            StatusMessage = "5×5 cm ArUco ile koli ölçüleri hesaplanıyor...";
             var res = await _apiService.MeasureDualAngleAsync(top, side);
             Width = res.Width;
             Length = res.Length;
@@ -65,6 +60,17 @@ public class BoxTypeManagementViewModel : BaseViewModel
         {
             IsBusy = false;
         }
+    }
+
+    private async Task MeasureBoxViaCameraAsync()
+    {
+        var top = await CameraMediaHelper.PickFromFileAsync("Koli Üst Görseli Seçin (5x5 cm ArUco)", Logger);
+        if (!top.IsSuccess) { StatusMessage = top.ErrorMessage ?? "Üst görsel alınamadı."; return; }
+
+        var side = await CameraMediaHelper.PickFromFileAsync("Koli Yan Görseli Seçin (5x5 cm ArUco)", Logger);
+        if (!side.IsSuccess) { StatusMessage = side.ErrorMessage ?? "Yan görsel alınamadı."; return; }
+
+        await MeasureBoxFromImagesAsync(top, side);
     }
 
     private async Task SaveBoxTypeAsync()
