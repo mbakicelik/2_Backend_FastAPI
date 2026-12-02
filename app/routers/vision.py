@@ -4,15 +4,17 @@ CPU-yoğun OpenCV işlemleri olay döngüsünü bloklamamak için senkron `def` 
 """
 from __future__ import annotations
 
+from typing import Optional
+
 import cv2
 import numpy as np
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 
 from app.core.config import get_settings
 from app.core.metrics import metrics
 from app.core.security import verify_api_key
-from app.schemas.dtos import DualAngleMeasureResponse, ScanCodeResponse
+from app.schemas.dtos import DualAngleMeasureResponse, LiveDetectResponse, ScanCodeResponse
 from app.services.barcode_service import BarcodeAndQRService
 from app.services.vision_service import DualAngleDimensionEngine
 
@@ -56,10 +58,44 @@ def _read_and_decode_upload(upload: UploadFile) -> np.ndarray:
     return img
 
 
+@router.post("/live-detect", response_model=LiveDetectResponse)
+def live_detect_endpoint(
+    frame: UploadFile = File(..., description="Canlı kamera önizleme karesi (düşük çözünürlüklü JPEG)"),
+    is_side_view: bool = Form(False),
+    tap_x: Optional[float] = Form(None),
+    tap_y: Optional[float] = Form(None),
+    marker_on_product: bool = Form(True),
+):
+    """Canlı kamera ekranında ArUco (mavi) + ürün (yeşil) tespiti ve anlık cm tahmini."""
+    settings = get_settings()
+    frame_bgr = _read_and_decode_upload(frame)
+    engine = DualAngleDimensionEngine(
+        marker_size_mm=settings.aruco_marker_size_mm,
+        expected_marker_id=settings.expected_aruco_id,
+        allow_unverified_fallback=settings.allow_unverified_fallback,
+        max_edge_px=840,
+    )
+    tap_norm = (tap_x, tap_y) if (tap_x is not None and tap_y is not None) else None
+    return engine.live_detect_frame(
+        frame_bgr,
+        is_side_view=is_side_view,
+        tap_norm=tap_norm,
+        marker_on_product=marker_on_product,
+    )
+
+
 @router.post("/measure-dual-angle", response_model=DualAngleMeasureResponse)
 def measure_dual_angle_endpoint(
     top_image: UploadFile = File(..., description="Aşama 1: 5x5 cm ArUco Marker ile Kuşbakışı / Üst Görsel"),
     side_image: UploadFile = File(..., description="Aşama 2: 5x5 cm ArUco Marker ile Profil / Yan Görsel"),
+    top_tap_x: Optional[float] = Form(None),
+    top_tap_y: Optional[float] = Form(None),
+    top_preview_aspect: Optional[float] = Form(None),
+    side_tap_x: Optional[float] = Form(None),
+    side_tap_y: Optional[float] = Form(None),
+    side_preview_aspect: Optional[float] = Form(None),
+    top_marker_on_product: bool = Form(False),
+    side_marker_on_product: bool = Form(False),
 ):
     """Senkron `def` -> FastAPI threadpool üzerinde çalışır, event loop'u bloklamaz (P1-3)."""
     settings = get_settings()
@@ -71,8 +107,19 @@ def measure_dual_angle_endpoint(
         allow_unverified_fallback=settings.allow_unverified_fallback,
         max_edge_px=settings.max_image_edge_px,
     )
+    top_tap = (top_tap_x, top_tap_y) if (top_tap_x is not None and top_tap_y is not None) else None
+    side_tap = (side_tap_x, side_tap_y) if (side_tap_x is not None and side_tap_y is not None) else None
     try:
-        measurement = engine.measure_dual_angle(top_bgr, side_bgr)
+        measurement = engine.measure_dual_angle(
+            top_bgr,
+            side_bgr,
+            top_tap_norm=top_tap,
+            top_preview_aspect=top_preview_aspect,
+            side_tap_norm=side_tap,
+            side_preview_aspect=side_preview_aspect,
+            top_marker_on_product=top_marker_on_product,
+            side_marker_on_product=side_marker_on_product,
+        )
     except ValueError as exc:
         metrics.record_vision_failure()
         raise HTTPException(status_code=422, detail=str(exc))

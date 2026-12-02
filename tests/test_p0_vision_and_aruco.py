@@ -341,6 +341,91 @@ class TestP0VisionAndAruco(unittest.TestCase):
         self.assertEqual(plain_code, "PRD-7788")
         self.assertIsNone(plain_name)
 
+    def test_v4_live_detect_and_tap_to_select_product(self):
+        """Canlı kamera karesi (live_detect_frame) ve ekrana dokun-seç (tap_norm) doğrulaması."""
+        ppm = 3.0
+        th, tw = 900, 1200
+        rng = np.random.default_rng(7)
+        frame = np.clip(
+            np.full((th, tw, 3), (150, 170, 185), dtype=np.float32) + rng.normal(0, 6.0, (th, tw, 3)),
+            0, 255,
+        ).astype(np.uint8)
+
+        # Sol tarafta 50mm ArUco kartı
+        marker_px = int(round(50.0 * ppm))
+        aruco = BarcodeAndQRService.render_aruco_marker_bgr(0, marker_px)
+        card = cv2.copyMakeBorder(aruco, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=(245, 245, 245))
+        ch, cw = card.shape[:2]
+        frame[150 : 150 + ch, 80 : 80 + cw] = card
+
+        # Masada iki farklı nesne: solda büyük yeşil defter (18x22 cm), sağda küçük mavi kutu (8x10 cm)
+        frame[140:680, 360:760] = (75, 145, 85)   # büyük nesne
+        frame[420:660, 860:1100] = (175, 80, 45)  # hedef küçük nesne (8x8 cm)
+
+        # ArUco + otomatik canlı tespit (Marker Yanda modu)
+        live_auto = self.engine.live_detect_frame(frame, is_side_view=False, marker_on_product=False)
+        self.assertTrue(live_auto["marker_detected"])
+        self.assertEqual(len(live_auto["marker_quad_norm"]), 8)
+        self.assertTrue(live_auto["product_detected"])
+        self.assertEqual(len(live_auto["product_quad_norm"]), 8)
+
+        # Kullanıcı küçük mavi kutunun ortasına dokunduğunda (x=980/1200, y=540/900) tam o nesneyi seçmeli
+        tap_x, tap_y = 980.0 / tw, 540.0 / th
+        live_tap = self.engine.live_detect_frame(
+            frame, is_side_view=False, tap_norm=(tap_x, tap_y), marker_on_product=False
+        )
+        self.assertTrue(live_tap["product_detected"])
+        self.assertAlmostEqual(live_tap["estimated_primary_cm"], 8.0, delta=1.5)
+        self.assertAlmostEqual(live_tap["estimated_secondary_cm"], 8.0, delta=1.5)
+
+    def test_v5_marker_on_top_of_box_full_coverage(self):
+        """Marker Kutu Üstünde modu: ArUco kutunun tam üstündeyken yeşil alan marker altını da deliksiz kaplamalı."""
+        ppm = 3.0
+        w_cm, l_cm, h_cm = 14.0, 20.0, 10.0
+        rng = np.random.default_rng(99)
+
+        # Üst çekim: ahşap masa üzerinde 14x20 cm kutu + ArUco kartı kutunun TAM ÜSTÜNDE (köşeye yakın)
+        th, tw = 1000, 1400
+        top = np.clip(
+            np.full((th, tw, 3), (150, 170, 190), dtype=np.float32) + rng.normal(0, 7.0, (th, tw, 3)),
+            0, 255,
+        ).astype(np.uint8)
+        pw = int(round(w_cm * 10 * ppm))
+        pl = int(round(l_cm * 10 * ppm))
+        bx0, by0 = 400, 290
+        top[by0 : by0 + pw, bx0 : bx0 + pl] = (165, 85, 45)
+
+        marker_px = int(round(50.0 * ppm))
+        aruco = BarcodeAndQRService.render_aruco_marker_bgr(0, marker_px)
+        card = cv2.copyMakeBorder(aruco, 22, 22, 22, 22, cv2.BORDER_CONSTANT, value=(245, 245, 245))
+        ch, cw = card.shape[:2]
+        # Kartı kutunun sol-üst bölgesinin içine koy (delik açılırsa uzunluk ~13 cm'ye düşer!)
+        top[by0 + 40 : by0 + 40 + ch, bx0 + 35 : bx0 + 35 + cw] = card
+
+        # Yan çekim: duvar + masa üzerinde 20x10 cm kutu + ArUco kartı kutunun ön yüzünde
+        sh, sw = 900, 1400
+        side = np.zeros((sh, sw, 3), dtype=np.uint8)
+        gy = 700
+        side[:gy, :] = (210, 215, 220)
+        side[gy:, :] = (80, 95, 115)
+        side = np.clip(side.astype(np.float32) + rng.normal(0, 6.0, (sh, sw, 3)), 0, 255).astype(np.uint8)
+        ph = int(round(h_cm * 10 * ppm))
+        side[gy - ph : gy, bx0 : bx0 + pl] = (165, 85, 45)
+        side[gy - ph + 45 : gy - ph + 45 + ch, bx0 + 80 : bx0 + 80 + cw] = card
+
+        live_top = self.engine.live_detect_frame(top, is_side_view=False, marker_on_product=True)
+        self.assertTrue(live_top["marker_detected"])
+        self.assertTrue(live_top["product_detected"])
+        self.assertAlmostEqual(live_top["estimated_primary_cm"], w_cm, delta=1.2)
+        self.assertAlmostEqual(live_top["estimated_secondary_cm"], l_cm, delta=1.5)
+
+        res = self.engine.measure_dual_angle(
+            top, side, top_marker_on_product=True, side_marker_on_product=True
+        )
+        self.assertLessEqual(abs(res["width"] - w_cm) / w_cm, 0.08, f"width={res['width']} expected={w_cm}")
+        self.assertLessEqual(abs(res["length"] - l_cm) / l_cm, 0.08, f"length={res['length']} expected={l_cm}")
+        self.assertLessEqual(abs(res["height"] - h_cm) / h_cm, 0.08, f"height={res['height']} expected={h_cm}")
+
 
 if __name__ == "__main__":
     unittest.main()

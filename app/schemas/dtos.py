@@ -58,6 +58,21 @@ class ScanCodeResponse(AppBaseModel):
     decoder_used: Optional[str] = Field(None, description="Kodu çözen motor (pyzbar, opencv_qr, opencv_barcode, internal_scanline)")
 
 
+class LiveDetectResponse(AppBaseModel):
+    marker_detected: bool = Field(False, description="Canlı karede ArUco marker bulundu mu?")
+    marker_id: Optional[int] = Field(None, description="Tespit edilen ArUco ID")
+    marker_quad_norm: Optional[List[float]] = Field(None, description="Önizleme karesinde mavi ArUco 4 köşe [x0,y0..x3,y3] (0..1)")
+    product_detected: bool = Field(False, description="Canlı karede ürün bulundu mu?")
+    product_quad_norm: Optional[List[float]] = Field(None, description="Önizleme karesinde yeşil ürün 4 köşe [x0,y0..x3,y3] (0..1)")
+    product_polygon_norm: Optional[List[float]] = Field(None, description="Önizleme karesinde sadeleştirilmiş ürün kontur poligonu (0..1)")
+    estimated_primary_cm: Optional[float] = Field(None, description="Üstte Genişlik (cm), Yanda Yükseklik (cm)")
+    estimated_secondary_cm: Optional[float] = Field(None, description="Üstte Uzunluk (cm), Yanda Yatay (cm)")
+    ppm: Optional[float] = Field(None, description="Piksel/mm ölçeği")
+    confidence: float = Field(0.0, ge=0.0, le=1.0, description="Canlı tespit güveni")
+    method: Optional[str] = Field(None, description="Kullanılan segmentasyon yöntemi")
+    status_hint: str = Field("", description="Kamerada gösterilecek kısa rehber mesajı")
+
+
 class ProductCreateRequest(AppBaseModel):
     product_code: Optional[str] = Field(None, max_length=50, description="Boş bırakılırsa etiketteki barkoddan veya ürün adından otomatik üretilir")
     product_name: str = Field(..., min_length=1, max_length=150)

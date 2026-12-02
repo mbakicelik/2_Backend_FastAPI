@@ -13,7 +13,11 @@ public record CapturedImageResult(
     string ContentType,
     string FileName,
     string? ErrorMessage = null,
-    bool RequestSystemCameraFallback = false)
+    bool RequestSystemCameraFallback = false,
+    double? TapNormX = null,
+    double? TapNormY = null,
+    double? PreviewAspect = null,
+    bool MarkerOnProduct = true)
 {
     public bool IsSuccess => Bytes.Length > 0 && string.IsNullOrEmpty(ErrorMessage);
 }

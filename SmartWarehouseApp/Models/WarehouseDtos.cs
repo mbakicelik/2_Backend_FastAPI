@@ -117,6 +117,45 @@ public class ScanCodeResponseDto
     public string? DecoderUsed { get; set; }
 }
 
+public class LiveDetectResponseDto
+{
+    [JsonPropertyName("marker_detected")]
+    public bool MarkerDetected { get; set; }
+
+    [JsonPropertyName("marker_id")]
+    public int? MarkerId { get; set; }
+
+    [JsonPropertyName("marker_quad_norm")]
+    public List<double>? MarkerQuadNorm { get; set; }
+
+    [JsonPropertyName("product_detected")]
+    public bool ProductDetected { get; set; }
+
+    [JsonPropertyName("product_quad_norm")]
+    public List<double>? ProductQuadNorm { get; set; }
+
+    [JsonPropertyName("product_polygon_norm")]
+    public List<double>? ProductPolygonNorm { get; set; }
+
+    [JsonPropertyName("estimated_primary_cm")]
+    public double? EstimatedPrimaryCm { get; set; }
+
+    [JsonPropertyName("estimated_secondary_cm")]
+    public double? EstimatedSecondaryCm { get; set; }
+
+    [JsonPropertyName("ppm")]
+    public double? Ppm { get; set; }
+
+    [JsonPropertyName("confidence")]
+    public double Confidence { get; set; }
+
+    [JsonPropertyName("method")]
+    public string? Method { get; set; }
+
+    [JsonPropertyName("status_hint")]
+    public string StatusHint { get; set; } = string.Empty;
+}
+
 public class ProductCreateRequestDto
 {
     [JsonPropertyName("product_code")]

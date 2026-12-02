@@ -9,12 +9,14 @@ namespace SmartWarehouse.Client.Views;
 public class BoxTypeManagementPage : ContentPage
 {
     private readonly BoxTypeManagementViewModel _vm;
+    private readonly IWarehouseApiService _apiService;
     private readonly IFileLoggerService _logger;
     private static readonly TurkishDecimalConverter DecimalConv = new();
 
-    public BoxTypeManagementPage(BoxTypeManagementViewModel viewModel, IFileLoggerService logger)
+    public BoxTypeManagementPage(BoxTypeManagementViewModel viewModel, IWarehouseApiService apiService, IFileLoggerService logger)
     {
         _vm = viewModel;
+        _apiService = apiService;
         _logger = logger;
         BindingContext = _vm;
         Title = "Koli Tipleri";
@@ -100,14 +102,26 @@ public class BoxTypeManagementPage : ContentPage
     {
         try
         {
-            var topModal = new LiveCameraCapturePage(CameraCaptureStage.TopDownView, _logger);
+            var (granted, permError) = await CameraMediaHelper.EnsureCameraPermissionAsync(_logger);
+            if (!granted)
+            {
+                _vm.StatusMessage = permError ?? "Kamera izni verilmedi.";
+                await DisplayAlertAsync("Kamera İzni Gerekli", _vm.StatusMessage, "Tamam");
+                return;
+            }
+
+            var topModal = new LiveCameraCapturePage(CameraCaptureStage.TopDownView, _apiService, _logger);
             await Navigation.PushModalAsync(topModal);
             var top = await topModal.WaitForResultAsync();
+            if (top != null && top.RequestSystemCameraFallback)
+                top = await CameraMediaHelper.CaptureFromCameraAsync("Koli Üst Görsel", _logger);
             if (top == null || !top.IsSuccess) return;
 
-            var sideModal = new LiveCameraCapturePage(CameraCaptureStage.SideProfileView, _logger);
+            var sideModal = new LiveCameraCapturePage(CameraCaptureStage.SideProfileView, _apiService, _logger);
             await Navigation.PushModalAsync(sideModal);
             var side = await sideModal.WaitForResultAsync();
+            if (side != null && side.RequestSystemCameraFallback)
+                side = await CameraMediaHelper.CaptureFromCameraAsync("Koli Yan Görsel", _logger);
             if (side == null || !side.IsSuccess) return;
 
             await _vm.MeasureBoxFromImagesAsync(top, side);

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -13,6 +14,7 @@ namespace SmartWarehouse.Client.Services;
 public interface IWarehouseApiService
 {
     Task<HealthCheckResponseDto> CheckHealthAsync(CancellationToken ct = default);
+    Task<LiveDetectResponseDto?> LiveDetectFrameAsync(byte[] frameJpeg, bool isSideView, double? tapX = null, double? tapY = null, bool markerOnProduct = true, CancellationToken ct = default);
     Task<DualAngleMeasureResponseDto> MeasureDualAngleAsync(CapturedImageResult topImage, CapturedImageResult sideImage, CancellationToken ct = default);
     Task<ScanCodeResponseDto> ScanCodeFromImageAsync(CapturedImageResult image, CancellationToken ct = default);
     Task<List<ProductSummaryDto>> GetProductsAsync(CancellationToken ct = default);
@@ -64,6 +66,34 @@ public class WarehouseApiService : IWarehouseApiService
         return (await resp.Content.ReadFromJsonAsync<HealthCheckResponseDto>(cancellationToken: ct))!;
     }
 
+    public async Task<LiveDetectResponseDto?> LiveDetectFrameAsync(
+        byte[] frameJpeg,
+        bool isSideView,
+        double? tapX = null,
+        double? tapY = null,
+        bool markerOnProduct = true,
+        CancellationToken ct = default)
+    {
+        using var content = new MultipartFormDataContent();
+        var frameContent = new ByteArrayContent(frameJpeg);
+        frameContent.Headers.ContentType = MediaTypeHeaderValue.Parse("image/jpeg");
+        content.Add(frameContent, "frame", "live_frame.jpg");
+        content.Add(new StringContent(isSideView ? "true" : "false"), "is_side_view");
+        content.Add(new StringContent(markerOnProduct ? "true" : "false"), "marker_on_product");
+
+        if (tapX.HasValue && tapY.HasValue)
+        {
+            content.Add(new StringContent(tapX.Value.ToString("0.0000", CultureInfo.InvariantCulture)), "tap_x");
+            content.Add(new StringContent(tapY.Value.ToString("0.0000", CultureInfo.InvariantCulture)), "tap_y");
+        }
+
+        using var req = CreateRequest(HttpMethod.Post, "/api/v1/vision/live-detect", content);
+        using var resp = await _httpClient.SendAsync(req, ct);
+        if (!resp.IsSuccessStatusCode)
+            return null;
+        return await resp.Content.ReadFromJsonAsync<LiveDetectResponseDto>(cancellationToken: ct);
+    }
+
     public async Task<DualAngleMeasureResponseDto> MeasureDualAngleAsync(
         CapturedImageResult topImage, CapturedImageResult sideImage, CancellationToken ct = default)
     {
@@ -76,6 +106,25 @@ public class WarehouseApiService : IWarehouseApiService
         var sideContent = new ByteArrayContent(sideImage.Bytes);
         sideContent.Headers.ContentType = MediaTypeHeaderValue.Parse(sideImage.ContentType);
         content.Add(sideContent, "side_image", sideImage.FileName);
+
+        content.Add(new StringContent(topImage.MarkerOnProduct ? "true" : "false"), "top_marker_on_product");
+        content.Add(new StringContent(sideImage.MarkerOnProduct ? "true" : "false"), "side_marker_on_product");
+
+        if (topImage.TapNormX.HasValue && topImage.TapNormY.HasValue)
+        {
+            content.Add(new StringContent(topImage.TapNormX.Value.ToString("0.0000", CultureInfo.InvariantCulture)), "top_tap_x");
+            content.Add(new StringContent(topImage.TapNormY.Value.ToString("0.0000", CultureInfo.InvariantCulture)), "top_tap_y");
+            if (topImage.PreviewAspect.HasValue)
+                content.Add(new StringContent(topImage.PreviewAspect.Value.ToString("0.0000", CultureInfo.InvariantCulture)), "top_preview_aspect");
+        }
+
+        if (sideImage.TapNormX.HasValue && sideImage.TapNormY.HasValue)
+        {
+            content.Add(new StringContent(sideImage.TapNormX.Value.ToString("0.0000", CultureInfo.InvariantCulture)), "side_tap_x");
+            content.Add(new StringContent(sideImage.TapNormY.Value.ToString("0.0000", CultureInfo.InvariantCulture)), "side_tap_y");
+            if (sideImage.PreviewAspect.HasValue)
+                content.Add(new StringContent(sideImage.PreviewAspect.Value.ToString("0.0000", CultureInfo.InvariantCulture)), "side_preview_aspect");
+        }
 
         using var req = CreateRequest(HttpMethod.Post, "/api/v1/vision/measure-dual-angle", content);
         using var resp = await _httpClient.SendAsync(req, ct);

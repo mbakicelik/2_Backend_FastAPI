@@ -11,12 +11,14 @@ namespace SmartWarehouse.Client.Views;
 public class ProductMeasurementPage : ContentPage
 {
     private readonly ProductMeasurementViewModel _vm;
+    private readonly IWarehouseApiService _apiService;
     private readonly IFileLoggerService _logger;
     private static readonly TurkishDecimalConverter DecimalConv = new();
 
-    public ProductMeasurementPage(ProductMeasurementViewModel viewModel, IFileLoggerService logger)
+    public ProductMeasurementPage(ProductMeasurementViewModel viewModel, IWarehouseApiService apiService, IFileLoggerService logger)
     {
         _vm = viewModel;
+        _apiService = apiService;
         _logger = logger;
         BindingContext = _vm;
         Title = "Ürün Ölçüm";
@@ -374,7 +376,7 @@ public class ProductMeasurementPage : ContentPage
             }
 
             var stage = isTop ? CameraCaptureStage.TopDownView : CameraCaptureStage.SideProfileView;
-            var modal = new LiveCameraCapturePage(stage, _logger);
+            var modal = new LiveCameraCapturePage(stage, _apiService, _logger);
             await Navigation.PushModalAsync(modal);
             var img = await modal.WaitForResultAsync();
 
