@@ -395,6 +395,107 @@ class BarcodeAndQRService:
         c.save()
         return buf.getvalue()
 
+    @classmethod
+    def generate_multi_size_aruco_kit_pdf(cls, dpi: int = 300) -> bytes:
+        """
+        Tek A4 sayfada 3 otomatik tanınan ArUco kalibrasyon kartı (ID #0=50mm, ID #1=30mm, ID #2=20mm)
+        + 100 mm doğrulama cetveli içeren baskı kiti PDF'i üretir.
+        """
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.units import mm as rl_mm
+        from reportlab.lib.utils import ImageReader
+        from reportlab.pdfgen import canvas
+
+        buf = io.BytesIO()
+        c = canvas.Canvas(buf, pagesize=A4)
+        page_w, page_h = A4
+
+        c.setTitle("ArUco Coklu Boyut Kalibrasyon Kiti (50mm / 30mm / 20mm)")
+        c.setFont("Helvetica-Bold", 15)
+        c.drawCentredString(
+            page_w / 2.0,
+            page_h - 22 * rl_mm,
+            "Akilli Depo - Otomatik Taninan ArUco Kalibrasyon Kiti",
+        )
+        c.setFont("Helvetica", 10)
+        notes = [
+            "1. Yazicida '%100 / Gercek Boyut (Actual Size)' seciniz (Sayfaya Sigdir KAPALI).",
+            "2. Her kartin ID numarasi farklidir; uygulama kutudaki kartin boyutunu OTOMATIK tanir:",
+            "   - ID #0 = 5x5 cm (50 mm, buyuk koliler)  |  ID #1 = 3x3 cm (30 mm, standart)  |  ID #2 = 2x2 cm (20 mm, ince/kucuk kutular)",
+            "3. Kesikli cizgiden kesip siyah kareyi cetvelle kontrol ediniz (beyaz cerceve olcume dahil degildir).",
+        ]
+        y_cur = page_h - 32 * rl_mm
+        for line in notes:
+            c.drawString(16 * rl_mm, y_cur, line)
+            y_cur -= 5.8 * rl_mm
+
+        specs = [
+            (0, 50.0, 8.0, "ID #0 - 5x5 cm (50 mm)", "Buyuk koliler / Ust cekim"),
+            (1, 30.0, 5.0, "ID #1 - 3x3 cm (30 mm)", "Orta & ince kutular (onerilen)"),
+            (2, 20.0, 4.0, "ID #2 - 2x2 cm (20 mm)", "Cok ince yan profiller"),
+        ]
+
+        # Kart 0 (50 mm) üstte ortada; Kart 1 (30 mm) ve Kart 2 (20 mm) altta yan yana
+        placements = [
+            (specs[0], page_w / 2.0, page_h - 102 * rl_mm),
+            (specs[1], page_w * 0.31, page_h - 188 * rl_mm),
+            (specs[2], page_w * 0.70, page_h - 188 * rl_mm),
+        ]
+
+        for (m_id, phys_mm, qz_mm, title, sub), cx, cy in placements:
+            png_bytes, meta = cls.generate_printable_aruco_png(
+                marker_id=m_id,
+                physical_mm=phys_mm,
+                quiet_zone_mm=qz_mm,
+                dpi=dpi,
+            )
+            tot_mm = meta["total_physical_mm"]
+            ix = cx - (tot_mm * rl_mm) / 2.0
+            iy = cy - (tot_mm * rl_mm) / 2.0
+            c.drawImage(
+                ImageReader(io.BytesIO(png_bytes)),
+                ix,
+                iy,
+                width=tot_mm * rl_mm,
+                height=tot_mm * rl_mm,
+                preserveAspectRatio=True,
+                mask=None,
+            )
+            c.saveState()
+            c.setDash(3, 3)
+            c.setLineWidth(0.5)
+            c.rect(ix, iy, tot_mm * rl_mm, tot_mm * rl_mm)
+            c.restoreState()
+
+            c.setFont("Helvetica-Bold", 10.5)
+            c.drawCentredString(cx, iy - 6.5 * rl_mm, title)
+            c.setFont("Helvetica", 9)
+            c.drawCentredString(cx, iy - 11.5 * rl_mm, sub)
+
+        # 100 mm ölçek doğrulama cetveli
+        bar_y = 32 * rl_mm
+        bar_x = (page_w - 100 * rl_mm) / 2.0
+        c.setLineWidth(1.2)
+        c.line(bar_x, bar_y, bar_x + 100 * rl_mm, bar_y)
+        for tick_mm in range(0, 101, 10):
+            tx = bar_x + tick_mm * rl_mm
+            tick_h = 5 * rl_mm if tick_mm % 50 == 0 else 3 * rl_mm
+            c.line(tx, bar_y, tx, bar_y + tick_h)
+        c.setFont("Helvetica-Bold", 9)
+        c.drawString(bar_x, bar_y - 5 * rl_mm, "0 mm")
+        c.drawCentredString(bar_x + 50 * rl_mm, bar_y - 5 * rl_mm, "50 mm")
+        c.drawRightString(bar_x + 100 * rl_mm, bar_y - 5 * rl_mm, "100 mm")
+        c.setFont("Helvetica", 9)
+        c.drawCentredString(
+            page_w / 2.0,
+            bar_y - 12 * rl_mm,
+            "Olcek Dogrulama Cetveli: 0-100 mm cizgisi cetvelde tam 10.0 cm olmalidir.",
+        )
+
+        c.showPage()
+        c.save()
+        return buf.getvalue()
+
     # ------------------------------------------------------------------
     # P1-4: BARKOD (EAN-13) VE KOLİ QR ETİKET ÜRETİCİLERİ (PNG & PDF)
     # ------------------------------------------------------------------

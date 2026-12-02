@@ -426,6 +426,132 @@ class TestP0VisionAndAruco(unittest.TestCase):
         self.assertLessEqual(abs(res["length"] - l_cm) / l_cm, 0.08, f"length={res['length']} expected={l_cm}")
         self.assertLessEqual(abs(res["height"] - h_cm) / h_cm, 0.08, f"height={res['height']} expected={h_cm}")
 
+    def test_v6_mobilesam_messy_side_view_background(self):
+        """Lokal MobileSAM ONNX: karmaşık oda+monitör+masa arka planlı yan profilde kutuyu doğru seçmeli."""
+        from app.services.mobilesam_service import MobileSamSegmenter
+
+        sam = MobileSamSegmenter.get_instance()
+        if not sam.is_available():
+            self.skipTest("MobileSAM ONNX dosyaları bu ortamda kurulu değil.")
+
+        ppm = 3.0
+        l_cm, h_cm = 18.0, 9.0
+        sh, sw = 900, 1400
+        rng = np.random.default_rng(2026)
+
+        # Karmaşık oda/monitör/raf arka planı + alt yarı masa
+        side = np.zeros((sh, sw, 3), dtype=np.uint8)
+        gy = 700
+        side[:gy, :] = (205, 200, 195)
+        # Arkada koyu monitör, pencere parlaması, raf çizgileri
+        side[80:460, 120:620] = (45, 50, 58)
+        side[120:420, 160:580] = (140, 155, 175)
+        side[60:500, 950:1350] = (115, 105, 95)
+        side[gy:, :] = (95, 115, 135)
+        side = np.clip(side.astype(np.float32) + rng.normal(0, 7.0, (sh, sw, 3)), 0, 255).astype(np.uint8)
+
+        # Ön planda 18x9 cm iki renkli (altı turuncu, üstü açık gri) kutu + ön yüzünde 5x5 cm ArUco
+        pl = int(round(l_cm * 10 * ppm))
+        ph = int(round(h_cm * 10 * ppm))
+        bx0 = 430
+        side[gy - ph : gy - ph // 2, bx0 : bx0 + pl] = (210, 205, 200)
+        side[gy - ph // 2 : gy, bx0 : bx0 + pl] = (40, 110, 210)
+        cv2.rectangle(side, (bx0, gy - ph), (bx0 + pl, gy), (50, 50, 50), 2)
+
+        marker_px = int(round(50.0 * ppm))
+        aruco = BarcodeAndQRService.render_aruco_marker_bgr(0, marker_px)
+        card = cv2.copyMakeBorder(aruco, 18, 18, 18, 18, cv2.BORDER_CONSTANT, value=(248, 248, 248))
+        ch, cw = card.shape[:2]
+        side[gy - ph + 40 : gy - ph + 40 + ch, bx0 + 180 : bx0 + 180 + cw] = card
+
+        live_side = self.engine.live_detect_frame(side, is_side_view=True, marker_on_product=True)
+        self.assertTrue(live_side["marker_detected"])
+        self.assertTrue(live_side["product_detected"])
+        self.assertIn(
+            live_side["method"],
+            (
+                "mobilesam_lr_pair",
+                "mobilesam_lr_union",
+                "mobilesam_ring",
+                "mobilesam_ud_pair",
+                "mobilesam_left",
+                "mobilesam_right",
+                "mobilesam_up",
+                "mobilesam_down",
+                "mobilesam_box",
+                "marker_anchored_gc",
+                "box_lab_diff",
+            ),
+        )
+        self.assertAlmostEqual(live_side["estimated_primary_cm"], h_cm, delta=1.5)
+        self.assertAlmostEqual(live_side["estimated_secondary_cm"], l_cm, delta=2.0)
+
+    def test_v7_multi_size_aruco_id_and_card_only_rejection(self):
+        """
+        Çoklu ArUco ID otomatik tanıma (Üst: ID #0=50mm, Yan: ID #2=20mm) ve
+        yalnızca beyaz ArUco kartını (~7.4x7.4 cm) ürün sanma hatasının regresyon testi.
+        """
+        # 1) Kit PDF üretimi geçerli PDF dönmeli
+        kit_pdf = BarcodeAndQRService.generate_multi_size_aruco_kit_pdf(dpi=150)
+        self.assertTrue(kit_pdf.startswith(b"%PDF-"))
+        self.assertGreater(len(kit_pdf), 3000)
+
+        # 2) İnce karton kutu: 15.0 x 21.5 x 4.2 cm
+        #    Üst çekimde ID #0 (50 mm), yan çekimde ID #2 (20 mm) kutunun tam ortasında!
+        w_cm, l_cm, h_cm = 15.0, 21.5, 4.2
+
+        # Üst sahne (ppm = 2.6 px/mm -> 50 mm = 130 px)
+        ppm_top = 2.6
+        top_img = np.full((900, 1100, 3), (205, 208, 212), dtype=np.uint8)
+        bw_top = int(round(l_cm * 10 * ppm_top))
+        bh_top = int(round(w_cm * 10 * ppm_top))
+        bx0, by0 = 260, 240
+        cv2.rectangle(top_img, (bx0, by0), (bx0 + bw_top, by0 + bh_top), (112, 148, 186), -1)
+        cv2.rectangle(top_img, (bx0, by0), (bx0 + bw_top, by0 + bh_top), (70, 98, 130), 3)
+        # Beyaz kargo etiketi solda
+        cv2.rectangle(top_img, (bx0 + 35, by0 + 80), (bx0 + 185, by0 + 185), (242, 242, 242), -1)
+        m_top_px = int(round(50.0 * ppm_top))
+        qz_top = int(round(10.0 * ppm_top))
+        m_top_bgr = BarcodeAndQRService.render_aruco_marker_bgr(marker_id=0, side_px=m_top_px)
+        mx_t = bx0 + bw_top // 2 - m_top_px // 2 + 25
+        my_t = by0 + bh_top // 2 - m_top_px // 2
+        cv2.rectangle(top_img, (mx_t - qz_top, my_t - qz_top), (mx_t + m_top_px + qz_top, my_t + m_top_px + qz_top), (248, 248, 248), -1)
+        top_img[my_t : my_t + m_top_px, mx_t : mx_t + m_top_px] = m_top_bgr
+
+        # Yan sahne (karmaşık ofis arka planı, ppm = 3.2 px/mm -> 20 mm = 64 px)
+        ppm_side = 3.2
+        side_img = np.full((800, 1100, 3), (95, 102, 110), dtype=np.uint8)
+        cv2.rectangle(side_img, (0, 520), (1100, 800), (205, 210, 212), -1)  # açık masa
+        cv2.rectangle(side_img, (60, 80), (960, 360), (215, 220, 218), -1)  # arka pano
+        cv2.rectangle(side_img, (120, 330), (980, 460), (45, 55, 52), -1)   # koyu eşya
+        bw_side = int(round(l_cm * 10 * ppm_side))
+        bh_side = int(round(h_cm * 10 * ppm_side))
+        sx0, sy0 = 200, 525 - bh_side
+        cv2.rectangle(side_img, (sx0, sy0), (sx0 + bw_side, sy0 + bh_side), (110, 150, 192), -1)
+        cv2.rectangle(side_img, (sx0, sy0), (sx0 + bw_side, sy0 + bh_side), (68, 96, 128), 3)
+        m_side_px = int(round(20.0 * ppm_side))
+        qz_side = int(round(4.0 * ppm_side))
+        m_side_bgr = BarcodeAndQRService.render_aruco_marker_bgr(marker_id=2, side_px=m_side_px)
+        mx_s = sx0 + bw_side // 2 - m_side_px // 2
+        my_s = sy0 + bh_side // 2 - m_side_px // 2
+        cv2.rectangle(side_img, (mx_s - qz_side, my_s - qz_side), (mx_s + m_side_px + qz_side, my_s + m_side_px + qz_side), (248, 248, 248), -1)
+        side_img[my_s : my_s + m_side_px, mx_s : mx_s + m_side_px] = m_side_bgr
+
+        engine = DualAngleDimensionEngine(marker_size_mm=50.0, expected_marker_id=0)
+        res = engine.measure_dual_angle(
+            top_img,
+            side_img,
+            top_marker_on_product=True,
+            side_marker_on_product=True,
+        )
+        # Yan görselde ID #2 otomatik 20 mm olarak tanınmalı!
+        self.assertEqual(res["calibration_metrics"]["top_marker_size_mm"], 50.0)
+        self.assertEqual(res["calibration_metrics"]["side_marker_size_mm"], 20.0)
+        # Beyaz kart (7.4x7.4 cm) değil gerçek kutu (15.0x21.5x4.2 cm) dönmeli!
+        self.assertAlmostEqual(res["width"], w_cm, delta=1.5)
+        self.assertAlmostEqual(res["length"], l_cm, delta=1.5)
+        self.assertAlmostEqual(res["height"], h_cm, delta=1.2)
+
 
 if __name__ == "__main__":
     unittest.main()

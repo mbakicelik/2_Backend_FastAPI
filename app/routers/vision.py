@@ -189,3 +189,19 @@ def get_printable_aruco_marker(
             "X-ArUco-Black-PX": str(meta["black_side_px"]),
         },
     )
+
+
+@router.get("/aruco-kit")
+def get_multi_size_aruco_kit_pdf(
+    dpi: int = Query(300, ge=72, le=1200, description="Baskı DPI değeri"),
+):
+    """
+    Tek A4 sayfada otomatik tanınan 3 boy ArUco kiti PDF'i döner:
+    ID #0 = 50 mm (5×5 cm), ID #1 = 30 mm (3×3 cm), ID #2 = 20 mm (2×2 cm).
+    """
+    pdf_bytes = BarcodeAndQRService.generate_multi_size_aruco_kit_pdf(dpi=dpi)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'inline; filename="aruco_kit_50_30_20mm.pdf"'},
+    )

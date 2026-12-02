@@ -32,6 +32,13 @@ def create_app() -> FastAPI:
             except Exception:
                 logger.exception("Uygulama başlangıcında veritabanı hazırlığı başarısız oldu.")
                 raise
+        try:
+            from app.services.mobilesam_service import MobileSamSegmenter
+
+            sam_ready = MobileSamSegmenter.get_instance().is_available()
+            logger.info("Segmentasyon motoru: %s", "MobileSAM-ONNX (lokal)" if sam_ready else "OpenCV-Classical")
+        except Exception as exc:
+            logger.warning("MobileSAM başlangıç kontrolü uyarısı: %s", exc)
         yield
 
     fastapi_kwargs = {
@@ -82,13 +89,17 @@ def create_app() -> FastAPI:
 
     @application.get("/health", tags=["System"])
     def health_check():
+        from app.services.mobilesam_service import MobileSamSegmenter
+
         db_ok = check_db_connection() if SQLALCHEMY_AVAILABLE else None
         status_label = "ok" if (db_ok is True or db_ok is None) else "degraded"
+        sam_ok = MobileSamSegmenter.get_instance().is_available()
         return {
             "status": status_label,
             "calibration_mode": f"ARUCO_DICT_5X5_50_{int(settings.aruco_marker_size_mm)}MM",
             "marker_size_mm": settings.aruco_marker_size_mm,
             "database_connected": db_ok,
+            "ai_segmentation": "MobileSAM-ONNX" if sam_ok else "OpenCV-Classical",
         }
 
     @application.get("/metrics", tags=["System"], response_class=PlainTextResponse)

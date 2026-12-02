@@ -30,11 +30,22 @@ import cv2
 import numpy as np
 
 from app.services.barcode_service import BarcodeAndQRService
+from app.services.mobilesam_service import MobileSamSegmenter
 
 logger = logging.getLogger("smart_warehouse_backend.vision")
 
 ARUCO_MARKER_SIZE_MM: float = float(os.getenv("ARUCO_MARKER_SIZE_MM", "50.0"))
 ARUCO_MARKER_SIZE_CM: float = ARUCO_MARKER_SIZE_MM / 10.0
+
+# Çoklu ArUco boyutu otomatik tanıma tablosu (varsayılan 50 mm modunda ID'ye göre):
+#   ID #0 -> 50 mm (5×5 cm, büyük koliler)
+#   ID #1 -> 30 mm (3×3 cm, standart / ince kutular)
+#   ID #2 -> 20 mm (2×2 cm, çok küçük / ince ürünler)
+ARUCO_ID_SIZE_MAP_MM: Dict[int, float] = {
+    0: 50.0,
+    1: 30.0,
+    2: 20.0,
+}
 
 MIN_VALID_DIM_CM = 1.0
 MAX_VALID_DIM_CM = 300.0
@@ -59,12 +70,23 @@ class DualAngleDimensionEngine:
         expected_marker_id: int = 0,
         allow_unverified_fallback: bool = False,
         max_edge_px: int = 2000,
+        auto_id_sizes: bool = True,
     ):
         env_mm = float(os.getenv("ARUCO_MARKER_SIZE_MM", str(ARUCO_MARKER_SIZE_MM)))
         self.marker_size_mm = float(marker_size_mm if marker_size_mm is not None else env_mm)
         self.expected_marker_id = expected_marker_id
         self.allow_unverified_fallback = allow_unverified_fallback
         self.max_edge_px = max_edge_px
+        self.auto_id_sizes = auto_id_sizes
+
+    def _resolve_marker_size_mm(self, marker_id: int) -> float:
+        """
+        Varsayılan 50 mm yapılandırmasında ID #0=50mm, ID #1=30mm, ID #2=20mm olarak
+        otomatik ölçek belirler; kullanıcı özel bir marker_size_mm (örn. 75mm) verdiyse onu korur.
+        """
+        if self.auto_id_sizes and abs(self.marker_size_mm - 50.0) < 1e-3 and marker_id in ARUCO_ID_SIZE_MAP_MM:
+            return float(ARUCO_ID_SIZE_MAP_MM[marker_id])
+        return float(self.marker_size_mm)
 
     @staticmethod
     def _resize_for_processing(image_bgr: np.ndarray, max_edge_px: int) -> Tuple[np.ndarray, float]:
@@ -198,14 +220,17 @@ class DualAngleDimensionEngine:
             or y_max >= (h_img - 1 - margin_y)
         )
 
+        eff_marker_mm = self._resolve_marker_size_mm(chosen_id)
+
         return {
             "marker_id": chosen_id,
+            "marker_size_mm": eff_marker_mm,
             "corners": pts,
             "bbox": (x_min, y_min, x_max - x_min + 1, y_max - y_min + 1),
             "mean_side_px": mean_side_px,
             "vert_side_px": vert_px,
-            "ppm_mean": mean_side_px / self.marker_size_mm,
-            "ppm_vertical": vert_px / self.marker_size_mm,
+            "ppm_mean": mean_side_px / eff_marker_mm,
+            "ppm_vertical": vert_px / eff_marker_mm,
             "perspective_ratio": perspective_ratio,
             "near_border": near_border,
             "multiple_markers": len(detections) > 1,
@@ -322,7 +347,8 @@ class DualAngleDimensionEngine:
         rx1 = int(min(out_w - 1, np.ceil(rect_pts[:, 0].max())))
         ry1 = int(min(out_h - 1, np.ceil(rect_pts[:, 1].max())))
 
-        ppm_rect = target_side / self.marker_size_mm
+        eff_marker_mm = float(marker_info.get("marker_size_mm", self.marker_size_mm))
+        ppm_rect = target_side / eff_marker_mm
         try:
             H_inv = np.linalg.inv(H_shifted)
         except np.linalg.LinAlgError:
@@ -522,11 +548,14 @@ class DualAngleDimensionEngine:
         card_mask: np.ndarray,
         border_dom_lab: np.ndarray,
         marker_center: Tuple[int, int],
+        is_side_view: bool = False,
     ) -> Optional[np.ndarray]:
         """
         'Marker Kutu Üstünde' modu için ArUco kartını ve hemen etrafındaki kutu yüzeyini
         kesin ön plan (GC_FGD) tohumu alarak tüm kutuyu (markerın altı dahil, deliksiz)
         masa/arka plandan ayıran deterministik GrabCut.
+        Yan görünümde arka plan birden çok renkten oluştuğu için (tavan/duvar/masa) yalnızca
+        markerın sol-sağ hizasındaki kutu yüzey rengine benzer bağlı bileşen tohumlanır.
         """
         h, w = work_bgr.shape[:2]
         target_long = 400
@@ -549,41 +578,45 @@ class DualAngleDimensionEngine:
 
         # ArUco kartının hemen dışındaki halka = kutunun gerçek yüzey rengi
         ring_k = max(9, int(round(min(sh, sw) * 0.035)) | 1)
-        dil_card = cv2.dilate(small_card, cv2.getStructuringElement(cv2.MORPH_RECT, (ring_k, ring_k)), iterations=1)
+        if is_side_view:
+            # Yan çekimde yalnızca SOL/SAĞ yatay halka kullan (üstte duvar, altta masa olabilir)
+            horiz_k = cv2.getStructuringElement(cv2.MORPH_RECT, (ring_k * 2 + 1, 3))
+            dil_card = cv2.dilate(small_card, horiz_k, iterations=1)
+        else:
+            dil_card = cv2.dilate(small_card, cv2.getStructuringElement(cv2.MORPH_RECT, (ring_k, ring_k)), iterations=1)
         box_ring = (dil_card > 0) & (small_card == 0) & (inner_valid > 0)
 
         small_lab = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        mcx = int(round(max(0, min(w - 1, marker_center[0])) * scale))
+        mcy = int(round(max(0, min(h - 1, marker_center[1])) * scale))
 
-        # Dış arka plandan belirgin farklı + marker'a bağlı pikselleri PR_FGD yap
-        dl_bg = small_lab[:, :, 0] - border_dom_lab[0]
-        da_bg = small_lab[:, :, 1] - border_dom_lab[1]
-        db_bg = small_lab[:, :, 2] - border_dom_lab[2]
-        de_bg = np.sqrt(0.65 * dl_bg * dl_bg + 1.35 * da_bg * da_bg + 1.35 * db_bg * db_bg)
-        non_bg = ((de_bg > 20.0) | (small_card > 0)) & (inner_valid > 0)
-
-        # Kutu yüzeyi halkasındaki renge yakın bağlı pikselleri de PR_FGD yap
+        # Kutu yüzeyi halkasındaki renge yakın bağlı pikselleri PR_FGD yap
         box_ring_pts = small_lab[box_ring]
         if len(box_ring_pts) >= 20:
             box_lab = np.median(box_ring_pts, axis=0)
             de_box = np.linalg.norm(small_lab - box_lab, axis=2)
-            box_like = ((de_box < 26.0) | (small_card > 0)) & (inner_valid > 0)
+            box_thresh = 20.0 if is_side_view else 26.0
+            box_like = ((de_box < box_thresh) | (small_card > 0)) & (inner_valid > 0)
             n_b, b_lbls = cv2.connectedComponents(box_like.astype(np.uint8) * 255, connectivity=4)
-            mcx = int(round(max(0, min(w - 1, marker_center[0])) * scale))
-            mcy = int(round(max(0, min(h - 1, marker_center[1])) * scale))
             bl = int(b_lbls[mcy, mcx])
             if bl > 0:
                 comp_box = (b_lbls == bl)
-                if np.count_nonzero(comp_box) <= (sw * sh) * 0.62:
+                if np.count_nonzero(comp_box) <= (sw * sh) * (0.48 if is_side_view else 0.62):
                     gc_mask[comp_box] = cv2.GC_PR_FGD
 
-        n_nb, nb_lbls = cv2.connectedComponents(non_bg.astype(np.uint8) * 255, connectivity=4)
-        mcx = int(round(max(0, min(w - 1, marker_center[0])) * scale))
-        mcy = int(round(max(0, min(h - 1, marker_center[1])) * scale))
-        nl = int(nb_lbls[mcy, mcx])
-        if nl > 0:
-            comp_nb = (nb_lbls == nl)
-            if np.count_nonzero(comp_nb) <= (sw * sh) * 0.62:
-                gc_mask[comp_nb] = cv2.GC_PR_FGD
+        if not is_side_view:
+            # Üst çekimde zemin tek renkli olduğu için dış arka plandan belirgin farklı bölgeyi de destekle
+            dl_bg = small_lab[:, :, 0] - border_dom_lab[0]
+            da_bg = small_lab[:, :, 1] - border_dom_lab[1]
+            db_bg = small_lab[:, :, 2] - border_dom_lab[2]
+            de_bg = np.sqrt(0.65 * dl_bg * dl_bg + 1.35 * da_bg * da_bg + 1.35 * db_bg * db_bg)
+            non_bg = ((de_bg > 20.0) | (small_card > 0)) & (inner_valid > 0)
+            n_nb, nb_lbls = cv2.connectedComponents(non_bg.astype(np.uint8) * 255, connectivity=4)
+            nl = int(nb_lbls[mcy, mcx])
+            if nl > 0:
+                comp_nb = (nb_lbls == nl)
+                if np.count_nonzero(comp_nb) <= (sw * sh) * 0.62:
+                    gc_mask[comp_nb] = cv2.GC_PR_FGD
 
         # ArUco kartı ve yakın kutu halkası KESİN ÖN PLAN (GC_FGD)
         gc_mask[small_card > 0] = cv2.GC_FGD
@@ -1264,6 +1297,9 @@ class DualAngleDimensionEngine:
         tap_rect_xy: Optional[Tuple[float, float]] = None,
         fast_mode: bool = False,
         marker_on_product: bool = False,
+        natural_bgr: Optional[np.ndarray] = None,
+        raw_marker_bbox: Optional[Tuple[int, int, int, int]] = None,
+        tap_nat_xy: Optional[Tuple[float, float]] = None,
     ) -> Tuple[Dict[str, Any], List[str]]:
         """
         Rektifiye görüntüde ürünü tespit eder.
@@ -1385,7 +1421,7 @@ class DualAngleDimensionEngine:
             masks.append(("box_lab_diff", lab_box_mask))
 
             gc_anchor = cls._run_marker_anchored_grabcut_mask(
-                image_bgr, valid_mask, card_mask, border_dom_lab, marker_center
+                image_bgr, valid_mask, card_mask, border_dom_lab, marker_center, is_side_view=is_side_view
             )
             if gc_anchor is not None:
                 masks.append(("marker_anchored_gc", gc_anchor))
@@ -1434,6 +1470,72 @@ class DualAngleDimensionEngine:
                 gc_tight = cls._run_grabcut_mask(work_bgr, valid_mask, excluded_mask, border_margin_ratio=0.10)
                 if gc_tight is not None:
                     masks.append(("grabcut_tight", gc_tight))
+
+        # Lokal MobileSAM ONNX yapay zeka segmentasyonu:
+        # DOĞAL (yamultulmamış) kamera görüntüsü üzerinde ayrı tekil yön sorgularıyla çalışır,
+        # ardından temiz maskeleri H_shifted ile ölçüm düzlemine aktarır.
+        if (is_real_world or marker_on_product or tap_rect_xy is not None):
+            sam = MobileSamSegmenter.get_instance()
+            H_shifted = marker_info.get("H_shifted")
+            H_inv = marker_info.get("H_inv")
+            if sam.is_available() and natural_bgr is not None and raw_marker_bbox is not None and H_shifted is not None:
+                fallback_nat_pos: Optional[Tuple[float, float]] = None
+                if not marker_on_product and tap_nat_xy is None and H_inv is not None:
+                    for m_name, m_arr in masks:
+                        if m_name in ("local_surface", "saliency_roi", "lab_color"):
+                            ys, xs = np.where((m_arr > 0) & (excluded_mask == 0) & (valid_mask > 0))
+                            if len(xs) >= 150:
+                                r_pt = np.array([[[float(np.median(xs)), float(np.median(ys))]]], dtype=np.float32)
+                                mapped_nat = cv2.perspectiveTransform(r_pt, H_inv).reshape(2)
+                                fallback_nat_pos = (float(mapped_nat[0]), float(mapped_nat[1]))
+                                break
+
+                sam_nat_masks = sam.segment_on_natural_image(
+                    natural_bgr=natural_bgr,
+                    raw_marker_bbox=raw_marker_bbox,
+                    marker_on_product=marker_on_product,
+                    is_side_view=is_side_view,
+                    tap_nat_xy=tap_nat_xy,
+                    fallback_pos_xy=fallback_nat_pos,
+                )
+                sam_rect_by_name: Dict[str, np.ndarray] = {}
+                for sam_name, sam_nat_mask in sam_nat_masks:
+                    sam_rect = cv2.warpPerspective(
+                        sam_nat_mask,
+                        H_shifted,
+                        (img_w, img_h),
+                        flags=cv2.INTER_NEAREST,
+                        borderMode=cv2.BORDER_CONSTANT,
+                        borderValue=0,
+                    )
+                    sam_rect[valid_mask == 0] = 0
+                    if marker_on_product and card_mask is not None:
+                        # Duvar/masaya düşüp kadrajın çoğunu kaplayan sorguyu marker ile birleştirmeden ele
+                        if float(np.count_nonzero(sam_rect)) > valid_area * 0.62:
+                            continue
+                        sam_rect_by_name[sam_name] = sam_rect
+                        sam_rect = cls._keep_marker_connected_filled(sam_rect, card_mask, marker_center, kernel)
+                    else:
+                        sam_rect[excluded_mask > 0] = 0
+                    masks.append((sam_name, sam_rect))
+
+                # Yan/üst çekimde marker kutuyu ortadan ikiye böldüyse ve sol+sağ ayrı maskeler çıktıysa birleştir
+                if (
+                    marker_on_product
+                    and card_mask is not None
+                    and "mobilesam_left" in sam_rect_by_name
+                    and "mobilesam_right" in sam_rect_by_name
+                ):
+                    m_l = sam_rect_by_name["mobilesam_left"]
+                    m_r = sam_rect_by_name["mobilesam_right"]
+                    if (
+                        float(np.count_nonzero(m_l)) < valid_area * 0.42
+                        and float(np.count_nonzero(m_r)) < valid_area * 0.42
+                    ):
+                        lr_u = cv2.bitwise_or(m_l, m_r)
+                        if float(np.count_nonzero(lr_u)) < valid_area * 0.62:
+                            lr_u = cls._keep_marker_connected_filled(lr_u, card_mask, marker_center, kernel)
+                            masks.append(("mobilesam_lr_union", lr_u))
 
         # Kenar gradyan haritası (gerçek fotoğraflarda keskin kutu kenarlarını gölgelerden ayırmak için)
         grad_norm: Optional[np.ndarray] = None
@@ -1494,6 +1596,7 @@ class DualAngleDimensionEngine:
                 short_side = float(min(rw, rh))
                 xb, yb, wb, hb = cv2.boundingRect(cnt)
                 border_touches = cls._count_border_touches(cnt, valid_bbox, border_tol)
+                is_card_only = False
 
                 if not is_real_world:
                     border_factor = 1.0 if border_touches == 0 else (0.55 if border_touches == 1 else 0.15)
@@ -1526,6 +1629,8 @@ class DualAngleDimensionEngine:
 
                     if wb > valid_w * 0.78 or hb > valid_h * 0.78:
                         border_factor *= 0.15
+                    if is_side_view and hb > valid_h * 0.58 and fill_ratio < 0.85:
+                        border_factor *= 0.22
 
                     # Masa/arka plan dev bloklarını değil gerçek ürün boyut aralığını (2.5%..45%) ödüllendir
                     area_ratio = rect_area / valid_area
@@ -1558,13 +1663,17 @@ class DualAngleDimensionEngine:
                     marker_cx = mx + mw / 2.0
                     marker_cy = my + mh / 2.0
                     marker_anchor_factor = 1.0
+                    is_card_only = False
                     if marker_on_product:
                         contains_marker = cv2.pointPolygonTest(cnt, (float(marker_cx), float(marker_cy)), False) >= 0
                         if contains_marker and area_ratio <= 0.68:
                             marker_anchor_factor = 3.00
-                            # Sadece ArUco kartının kendisi yerine kartı saran gerçek kutuyu tercih et
-                            if card_area > 0 and area <= card_area * 1.15:
-                                marker_anchor_factor *= 0.65
+                            # Sadece ArUco kartının kendisi (~7.4x7.4 cm) ASLA gerçek ürün kutusunu geçmemeli!
+                            if card_area > 0 and area <= card_area * 1.32:
+                                is_card_only = True
+                                marker_anchor_factor *= 0.03
+                            elif card_area > 0 and area <= card_area * 1.55:
+                                marker_anchor_factor *= 0.30
                         else:
                             marker_anchor_factor = 0.10
                     else:
@@ -1597,14 +1706,24 @@ class DualAngleDimensionEngine:
                             ground_factor = 0.65
 
                     method_bonus = {
+                        "mobilesam_tap": 1.90,
+                        "mobilesam_ring": 1.85,
+                        "mobilesam_lr_pair": 1.82,
+                        "mobilesam_ud_pair": 1.75,
+                        "mobilesam_lr_union": 1.74,
+                        "mobilesam_left": 1.62,
+                        "mobilesam_right": 1.62,
+                        "mobilesam_up": 1.58,
+                        "mobilesam_down": 1.58,
+                        "mobilesam_box": 1.60,
                         "grabcut_tap": 1.65,
-                        "marker_anchored_gc": 1.45,
+                        "marker_anchored_gc": 1.42,
                         "box_lab_diff": 1.32,
                         "saliency_roi": 1.26,
                         "local_surface": 1.24,
                         "grabcut_local": 1.22,
                         "grabcut_guided": 1.16,
-                        "lab_edges": 1.18,
+                        "lab_edges": 1.22,
                         "lab_color": 1.10,
                         "grabcut": 0.98,
                         "grabcut_tight": 0.98,
@@ -1656,6 +1775,7 @@ class DualAngleDimensionEngine:
                         "method": method_name,
                         "bgr_mad": round(bgr_mad, 2),
                         "is_real_world": is_real_world,
+                        "is_card_only": is_card_only,
                         "score": float(score),
                         "valid_area": valid_area,
                     }
@@ -1903,9 +2023,11 @@ class DualAngleDimensionEngine:
         rect_bgr, valid_mask, rect_marker, ppm = self._rectify_image_by_marker(scaled_bgr, marker_info)
 
         tap_rect_xy: Optional[Tuple[float, float]] = None
+        tap_nat_xy: Optional[Tuple[float, float]] = None
         if tap_norm is not None and rect_marker.get("H_shifted") is not None:
             sh, sw = scaled_bgr.shape[:2]
             tpx, tpy = self._map_tap_norm_to_image_px(tap_norm, sw, sh, preview_aspect=preview_aspect)
+            tap_nat_xy = (tpx, tpy)
             pt_arr = np.array([[[tpx, tpy]]], dtype=np.float32)
             mapped = cv2.perspectiveTransform(pt_arr, rect_marker["H_shifted"]).reshape(2)
             rh, rw = rect_bgr.shape[:2]
@@ -1921,6 +2043,9 @@ class DualAngleDimensionEngine:
             tap_rect_xy=tap_rect_xy,
             fast_mode=fast_mode,
             marker_on_product=marker_on_product,
+            natural_bgr=scaled_bgr,
+            raw_marker_bbox=marker_info["bbox"],
+            tap_nat_xy=tap_nat_xy,
         )
         warnings.extend(f"{view_label}: {w}" for w in contour_warnings)
 
@@ -1982,8 +2107,10 @@ class DualAngleDimensionEngine:
         H_inv = rect_marker.get("H_inv")
 
         tap_rect_xy: Optional[Tuple[float, float]] = None
+        tap_nat_xy: Optional[Tuple[float, float]] = None
         if tap_norm is not None and H_shifted is not None:
             tpx, tpy = self._map_tap_norm_to_image_px(tap_norm, sw, sh, preview_aspect=None)
+            tap_nat_xy = (tpx, tpy)
             mapped = cv2.perspectiveTransform(np.array([[[tpx, tpy]]], dtype=np.float32), H_shifted).reshape(2)
             rh, rw = rect_bgr.shape[:2]
             if 0.0 <= mapped[0] < rw and 0.0 <= mapped[1] < rh:
@@ -1999,6 +2126,9 @@ class DualAngleDimensionEngine:
                 tap_rect_xy=tap_rect_xy,
                 fast_mode=True,
                 marker_on_product=marker_on_product,
+                natural_bgr=scaled_bgr,
+                raw_marker_bbox=marker_info["bbox"],
+                tap_nat_xy=tap_nat_xy,
             )
         except ValueError:
             return {
@@ -2059,6 +2189,22 @@ class DualAngleDimensionEngine:
             hint = f"Hazır ✓ {primary_cm:.1f} × {secondary_cm:.1f} cm"
 
         conf = min(0.98, max(0.35, float(target_obj.get("fill_ratio", 0.6)) * 0.95))
+        top_cands_dbg = ", ".join(
+            f"{c['method']}:{c['score']:.2f}" for c in target_obj.get("top_candidates", [])[:4]
+        )
+        logger.info(
+            "Canlı tespit [%s | ID=#%d (%.0fmm) | on_prod=%s]: %.1fx%.1f cm | secilen=%s (fill=%.2f, ppm=%.2f) | adaylar=[%s]",
+            "YAN" if is_side_view else "UST",
+            int(marker_info["marker_id"]),
+            float(marker_info.get("marker_size_mm", self.marker_size_mm)),
+            marker_on_product,
+            primary_cm,
+            secondary_cm,
+            target_obj["method"],
+            target_obj["fill_ratio"],
+            ppm,
+            top_cands_dbg,
+        )
         return {
             "marker_detected": True,
             "marker_id": int(marker_info["marker_id"]),
@@ -2250,6 +2396,9 @@ class DualAngleDimensionEngine:
                     )
                     consistency_bonus = 1.0 / (1.0 + 6.0 * rel_diff)
                     pair_score = (tc["score"] * sc["score"]) * (0.10 + 0.90 * consistency_bonus)
+                    # İki beyaz ArUco kartının kendi arasında %100 eşleşip kutuyu ezmesini engelle
+                    if tc.get("is_card_only") or sc.get("is_card_only"):
+                        pair_score *= 0.02
                     if pair_score > best_pair_score:
                         best_pair_score = pair_score
                         chosen_top = tc
@@ -2378,6 +2527,9 @@ class DualAngleDimensionEngine:
             len(warnings),
         )
 
+        top_marker_mm = float(top_view["marker_info"].get("marker_size_mm", self.marker_size_mm))
+        side_marker_mm = float(side_view["marker_info"].get("marker_size_mm", self.marker_size_mm))
+
         return {
             "width": width,
             "length": length,
@@ -2389,7 +2541,7 @@ class DualAngleDimensionEngine:
             "marker_detected": True,
             "marker_id": top_res["aruco_marker_id"],
             "aruco_marker_id": top_res["aruco_marker_id"],
-            "marker_size_mm": self.marker_size_mm,
+            "marker_size_mm": top_marker_mm,
             "ppm_top": top_res["ppm_horizontal"],
             "ppm_side": side_res["ppm_vertical"],
             "confidence": confidence,
@@ -2409,8 +2561,12 @@ class DualAngleDimensionEngine:
             "top_alt_quads_norm": top_alt_quads_norm,
             "side_alt_quads_norm": side_alt_quads_norm,
             "calibration_metrics": {
-                "reference_type": f"ARUCO_DICT_5X5_50 ({self.marker_size_mm:.1f} x {self.marker_size_mm:.1f} mm)",
-                "marker_size_mm": self.marker_size_mm,
+                "reference_type": f"ARUCO_DICT_5X5_50 (Ust:{top_marker_mm:.0f}mm / Yan:{side_marker_mm:.0f}mm)",
+                "marker_size_mm": top_marker_mm,
+                "top_marker_size_mm": top_marker_mm,
+                "side_marker_size_mm": side_marker_mm,
+                "top_marker_id": int(top_view["marker_info"]["marker_id"]),
+                "side_marker_id": int(side_view["marker_info"]["marker_id"]),
                 "ppm_top_mm": top_res["ppm_horizontal"],
                 "ppm_side_mm": side_res["ppm_vertical"],
                 "side_horizontal_cm": side_horiz,
