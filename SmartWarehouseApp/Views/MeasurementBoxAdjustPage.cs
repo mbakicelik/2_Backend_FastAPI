@@ -29,11 +29,15 @@ public class MeasurementBoxAdjustPage : ContentPage
 
     private readonly FreeQuadOverlayDrawable _drawable;
     private readonly GraphicsView _overlayView;
+    private readonly Label _titleLbl;
+    private readonly Label _hintLbl;
     private readonly Label _liveDimsLabel;
     private readonly Button? _nextCandidateBtn;
+    private readonly Button? _modeToggleBtn;
     private readonly TaskCompletionSource<AdjustedBoxResult?> _tcs = new();
 
-    private enum DragMode { None, Corner0, Corner1, Corner2, Corner3, MoveAll }
+    private bool _isCaliperMode;
+    private enum DragMode { None, Corner0, Corner1, Corner2, Corner3, MoveAll, CaliperTop, CaliperBottom, CaliperBand }
     private DragMode _dragMode = DragMode.None;
     private PointF _lastTouch;
 
@@ -47,6 +51,7 @@ public class MeasurementBoxAdjustPage : ContentPage
         List<double[]>? altQuadsNorm = null)
     {
         _isTopView = isTopView;
+        _isCaliperMode = !isTopView; // Yan profilde varsayılan olarak 2 yatay çizgili Kumpas Modu açılır!
         _rectW = Math.Max(1, rectifiedWidthPx);
         _rectH = Math.Max(1, rectifiedHeightPx);
         _ppm = Math.Max(0.01, ppm);
@@ -54,11 +59,14 @@ public class MeasurementBoxAdjustPage : ContentPage
             ? altQuadsNorm
             : new List<double[]> { NormalizeToQuad8(initialQuadNorm) };
 
-        Title = isTopView ? "Üst Ölçüm Köşelerini Düzelt" : "Yan Ölçüm Köşelerini Düzelt";
+        Title = isTopView ? "Üst Ölçüm Köşelerini Düzelt" : "Yan Profil Yükseklik Kumpası";
         BackgroundColor = Color.FromArgb("#0B1120");
 
         var startQuad = NormalizeToQuad8(initialQuadNorm);
-        _drawable = new FreeQuadOverlayDrawable(_rectW, _rectH, _ppm, startQuad);
+        _drawable = new FreeQuadOverlayDrawable(_rectW, _rectH, _ppm, startQuad)
+        {
+            IsCaliperMode = _isCaliperMode
+        };
 
         var imgBytesCopy = (byte[])rectifiedJpegBytes.Clone();
         var bgImage = new Image
@@ -81,14 +89,12 @@ public class MeasurementBoxAdjustPage : ContentPage
         {
             _dragMode = DragMode.None;
             _drawable.ActiveCornerIndex = -1;
+            _drawable.ActiveCaliperEdge = 0;
             _overlayView.Invalidate();
         };
 
-        var titleLbl = new Label
+        _titleLbl = new Label
         {
-            Text = isTopView
-                ? "Üst Görsel — 4 Köşeyi Bağımsız Sürükleyin"
-                : "Yan Profil — 4 Köşeyi Bağımsız Sürükleyin",
             FontSize = 15,
             FontAttributes = FontAttributes.Bold,
             TextColor = Colors.White,
@@ -102,39 +108,72 @@ public class MeasurementBoxAdjustPage : ContentPage
             TextColor = Color.FromArgb("#34D399"),
             HorizontalTextAlignment = TextAlignment.Center
         };
-        UpdateLiveLabel();
 
-        var hintLbl = new Label
+        _hintLbl = new Label
         {
-            Text = "Her yeşil köşe noktası bağımsız taşınır; ortaya basıp tüm çerçeveyi kaydırabilirsiniz.",
             FontSize = 11,
             TextColor = Color.FromArgb("#94A3B8"),
             HorizontalTextAlignment = TextAlignment.Center,
             LineBreakMode = LineBreakMode.WordWrap
         };
+        UpdateModeHeaderText();
+        UpdateLiveLabel();
 
         var headerStack = new VerticalStackLayout
         {
             Spacing = 4,
-            Children = { titleLbl, _liveDimsLabel, hintLbl }
+            Children = { _titleLbl, _liveDimsLabel, _hintLbl }
         };
+
+        if (!isTopView)
+        {
+            _modeToggleBtn = UiComponents.StyledButton(
+                "4 Köşe Moduna Geç",
+                Color.FromArgb("#0284C7"),
+                height: 36,
+                fontSize: 12);
+            _modeToggleBtn.Clicked += (_, _) =>
+            {
+                _isCaliperMode = !_isCaliperMode;
+                _drawable.IsCaliperMode = _isCaliperMode;
+                _modeToggleBtn.Text = _isCaliperMode ? "4 Köşe Moduna Geç" : "Kumpas Moduna Geç (2 Çizgi)";
+                UpdateModeHeaderText();
+                UpdateLiveLabel();
+                _overlayView.Invalidate();
+            };
+        }
 
         if (_altQuads.Count > 1)
         {
             _nextCandidateBtn = UiComponents.StyledButton(
-                $"Sonraki Otomatik Aday (1/{_altQuads.Count})",
+                $"Sonraki Aday (1/{_altQuads.Count})",
                 UiComponents.AccentBlue,
                 height: 36,
                 fontSize: 12);
-            _nextCandidateBtn.Margin = new Thickness(0, 4, 0, 0);
             _nextCandidateBtn.Clicked += (_, _) =>
             {
                 _altIndex = (_altIndex + 1) % _altQuads.Count;
                 _drawable.SetQuad(NormalizeToQuad8(_altQuads[_altIndex]));
-                _nextCandidateBtn.Text = $"Sonraki Otomatik Aday ({_altIndex + 1}/{_altQuads.Count})";
+                _nextCandidateBtn.Text = $"Sonraki Aday ({_altIndex + 1}/{_altQuads.Count})";
                 UpdateLiveLabel();
                 _overlayView.Invalidate();
             };
+        }
+
+        if (_modeToggleBtn != null && _nextCandidateBtn != null)
+        {
+            var toolRow = UiComponents.TwoColGrid(_modeToggleBtn, _nextCandidateBtn, spacing: 8);
+            toolRow.Margin = new Thickness(0, 4, 0, 0);
+            headerStack.Children.Add(toolRow);
+        }
+        else if (_modeToggleBtn != null)
+        {
+            _modeToggleBtn.Margin = new Thickness(0, 4, 0, 0);
+            headerStack.Children.Add(_modeToggleBtn);
+        }
+        else if (_nextCandidateBtn != null)
+        {
+            _nextCandidateBtn.Margin = new Thickness(0, 4, 0, 0);
             headerStack.Children.Add(_nextCandidateBtn);
         }
 
@@ -244,6 +283,16 @@ public class MeasurementBoxAdjustPage : ContentPage
             decimal longCm = Math.Round((decimal)Math.Max(pairACm, pairBCm), 2);
             return (shortCm, longCm);
         }
+        else if (_isCaliperMode)
+        {
+            // Kumpas Modu: üst ve alt yatay çizgi arasındaki doğrudan dikey piksel mesafesi
+            double yTop = (c[0].Y + c[1].Y) * 0.5;
+            double yBot = (c[2].Y + c[3].Y) * 0.5;
+            double hPx = Math.Max(1.0, Math.Abs(yBot - yTop) * _rectH);
+            double heightCm = (hPx / _ppm) / 10.0;
+            double horizCm = Math.Max(pairACm, pairBCm);
+            return (Math.Round((decimal)heightCm, 2), Math.Round((decimal)horizCm, 2));
+        }
         else
         {
             // Yan profilde dikey eksene daha yakın olan kenar çifti yüksekliktir
@@ -258,12 +307,33 @@ public class MeasurementBoxAdjustPage : ContentPage
         }
     }
 
+    private void UpdateModeHeaderText()
+    {
+        if (_isTopView)
+        {
+            _titleLbl.Text = "Üst Görsel — 4 Köşeyi Bağımsız Sürükleyin";
+            _hintLbl.Text = "Her yeşil köşe noktası bağımsız taşınır; ortaya basıp tüm çerçeveyi kaydırabilirsiniz.";
+        }
+        else if (_isCaliperMode)
+        {
+            _titleLbl.Text = "Yan Profil — Yükseklik Kumpası (2 Yatay Çizgi)";
+            _hintLbl.Text = "Üst çizgiyi kutunun tepesine, alt çizgiyi tabanına sürükleyin; Yükseklik (H) anında hesaplanır.";
+        }
+        else
+        {
+            _titleLbl.Text = "Yan Profil — 4 Köşeyi Bağımsız Sürükleyin";
+            _hintLbl.Text = "Eğik kutular için her yeşil köşeyi ayrı sürükleyebilir veya Kumpas Moduna dönebilirsiniz.";
+        }
+    }
+
     private void UpdateLiveLabel()
     {
         var (p, s) = ComputeCurrentCm();
         _liveDimsLabel.Text = _isTopView
             ? $"Genişlik: {p:0.0} cm  •  Uzunluk: {s:0.0} cm"
-            : $"Yükseklik: {p:0.0} cm  •  Yatay: {s:0.0} cm";
+            : _isCaliperMode
+                ? $"Yükseklik (H): {p:0.00} cm"
+                : $"Yükseklik: {p:0.0} cm  •  Yatay: {s:0.0} cm";
     }
 
     private void OnStartInteraction(object? sender, TouchEventArgs e)
@@ -274,6 +344,43 @@ public class MeasurementBoxAdjustPage : ContentPage
 
         var imgRect = _drawable.LastImageRect;
         if (imgRect.Width <= 1 || imgRect.Height <= 1) return;
+
+        if (_isCaliperMode)
+        {
+            float yTopNorm = (_drawable.Corners[0].Y + _drawable.Corners[1].Y) * 0.5f;
+            float yBotNorm = (_drawable.Corners[2].Y + _drawable.Corners[3].Y) * 0.5f;
+            if (yTopNorm > yBotNorm) (yTopNorm, yBotNorm) = (yBotNorm, yTopNorm);
+
+            float yTopPx = imgRect.Y + yTopNorm * imgRect.Height;
+            float yBotPx = imgRect.Y + yBotNorm * imgRect.Height;
+            float dTop = MathF.Abs(pt.Y - yTopPx);
+            float dBot = MathF.Abs(pt.Y - yBotPx);
+            const float lineHit = 48f;
+
+            if (dTop <= lineHit && dTop <= dBot)
+            {
+                _dragMode = DragMode.CaliperTop;
+                _drawable.ActiveCaliperEdge = 1;
+            }
+            else if (dBot <= lineHit)
+            {
+                _dragMode = DragMode.CaliperBottom;
+                _drawable.ActiveCaliperEdge = 2;
+            }
+            else if (pt.Y > yTopPx && pt.Y < yBotPx)
+            {
+                _dragMode = DragMode.CaliperBand;
+                _drawable.ActiveCaliperEdge = 3;
+            }
+            else
+            {
+                // Çizginin biraz dışına dokunulduysa en yakın çizgiyi seç
+                _dragMode = dTop <= dBot ? DragMode.CaliperTop : DragMode.CaliperBottom;
+                _drawable.ActiveCaliperEdge = dTop <= dBot ? 1 : 2;
+            }
+            _overlayView.Invalidate();
+            return;
+        }
 
         var screenPts = _drawable.GetScreenCorners(imgRect);
         const float hitR = 52f;
@@ -326,7 +433,31 @@ public class MeasurementBoxAdjustPage : ContentPage
         float dy = (pt.Y - _lastTouch.Y) / imgRect.Height;
         _lastTouch = pt;
 
-        if (_dragMode == DragMode.MoveAll)
+        if (_dragMode == DragMode.CaliperTop)
+        {
+            float yBot = (_drawable.Corners[2].Y + _drawable.Corners[3].Y) * 0.5f;
+            float yTop = Math.Clamp((_drawable.Corners[0].Y + _drawable.Corners[1].Y) * 0.5f + dy, 0.01f, yBot - 0.02f);
+            _drawable.Corners[0] = new PointF(_drawable.Corners[0].X, yTop);
+            _drawable.Corners[1] = new PointF(_drawable.Corners[1].X, yTop);
+        }
+        else if (_dragMode == DragMode.CaliperBottom)
+        {
+            float yTop = (_drawable.Corners[0].Y + _drawable.Corners[1].Y) * 0.5f;
+            float yBot = Math.Clamp((_drawable.Corners[2].Y + _drawable.Corners[3].Y) * 0.5f + dy, yTop + 0.02f, 0.99f);
+            _drawable.Corners[2] = new PointF(_drawable.Corners[2].X, yBot);
+            _drawable.Corners[3] = new PointF(_drawable.Corners[3].X, yBot);
+        }
+        else if (_dragMode == DragMode.CaliperBand)
+        {
+            float yTop = (_drawable.Corners[0].Y + _drawable.Corners[1].Y) * 0.5f;
+            float yBot = (_drawable.Corners[2].Y + _drawable.Corners[3].Y) * 0.5f;
+            float clampedDy = Math.Clamp(dy, 0.01f - yTop, 0.99f - yBot);
+            _drawable.Corners[0] = new PointF(_drawable.Corners[0].X, yTop + clampedDy);
+            _drawable.Corners[1] = new PointF(_drawable.Corners[1].X, yTop + clampedDy);
+            _drawable.Corners[2] = new PointF(_drawable.Corners[2].X, yBot + clampedDy);
+            _drawable.Corners[3] = new PointF(_drawable.Corners[3].X, yBot + clampedDy);
+        }
+        else if (_dragMode == DragMode.MoveAll)
         {
             float minX = 1f, minY = 1f, maxX = 0f, maxY = 0f;
             for (int i = 0; i < 4; i++)
@@ -414,6 +545,8 @@ public class MeasurementBoxAdjustPage : ContentPage
 
         public PointF[] Corners { get; } = new PointF[4];
         public int ActiveCornerIndex { get; set; } = -1;
+        public bool IsCaliperMode { get; set; }
+        public int ActiveCaliperEdge { get; set; } // 0=none, 1=top, 2=bottom, 3=band
         public RectF LastImageRect { get; private set; }
 
         public FreeQuadOverlayDrawable(int rectW, int rectH, double ppm, double[] quad8)
@@ -477,6 +610,14 @@ public class MeasurementBoxAdjustPage : ContentPage
             }
 
             LastImageRect = new RectF(drawX, drawY, drawW, drawH);
+
+            if (IsCaliperMode)
+            {
+                DrawCaliperOverlay(canvas, LastImageRect);
+                canvas.RestoreState();
+                return;
+            }
+
             var pts = GetScreenCorners(LastImageRect);
 
             // Seçim dışını serbest dörtgen etrafında yarı saydam karart (EvenOdd)
@@ -547,6 +688,83 @@ public class MeasurementBoxAdjustPage : ContentPage
             }
 
             canvas.RestoreState();
+        }
+
+        private void DrawCaliperOverlay(ICanvas canvas, RectF imgRect)
+        {
+            float yTopNorm = (Corners[0].Y + Corners[1].Y) * 0.5f;
+            float yBotNorm = (Corners[2].Y + Corners[3].Y) * 0.5f;
+            if (yTopNorm > yBotNorm) (yTopNorm, yBotNorm) = (yBotNorm, yTopNorm);
+
+            float yTop = imgRect.Y + yTopNorm * imgRect.Height;
+            float yBot = imgRect.Y + yBotNorm * imgRect.Height;
+            float x0 = imgRect.X;
+            float x1 = imgRect.X + imgRect.Width;
+
+            // Üst ve alt bant dışını karart
+            canvas.FillColor = Color.FromArgb("#88000000");
+            canvas.FillRectangle(x0, imgRect.Y, imgRect.Width, Math.Max(0, yTop - imgRect.Y));
+            canvas.FillRectangle(x0, yBot, imgRect.Width, Math.Max(0, (imgRect.Y + imgRect.Height) - yBot));
+
+            // Kumpas aralığını hafif yeşil vurgula
+            canvas.FillColor = Color.FromArgb("#2822C55E");
+            canvas.FillRectangle(x0, yTop, imgRect.Width, Math.Max(1, yBot - yTop));
+
+            // Üst ve Alt kumpas çizgileri
+            var topColor = ActiveCaliperEdge == 1 ? Color.FromArgb("#38BDF8") : Color.FromArgb("#22C55E");
+            var botColor = ActiveCaliperEdge == 2 ? Color.FromArgb("#38BDF8") : Color.FromArgb("#22C55E");
+
+            canvas.StrokeColor = topColor;
+            canvas.StrokeSize = ActiveCaliperEdge == 1 ? 4.5f : 3.2f;
+            canvas.DrawLine(x0, yTop, x1, yTop);
+
+            canvas.StrokeColor = botColor;
+            canvas.StrokeSize = ActiveCaliperEdge == 2 ? 4.5f : 3.2f;
+            canvas.DrawLine(x0, yBot, x1, yBot);
+
+            // Sürükleme kulakçıkları (Üst solda, Alt sağda — çakışmayı önler!)
+            DrawCaliperHandle(canvas, x0 + 54f, yTop, "▲ ÜST", topColor, ActiveCaliperEdge == 1);
+            DrawCaliperHandle(canvas, x1 - 54f, yBot, "▼ ALT", botColor, ActiveCaliperEdge == 2);
+
+            // Orta dikey çift yönlü ok + canlı H (cm) rozeti
+            float cx = (x0 + x1) * 0.5f;
+            float cy = (yTop + yBot) * 0.5f;
+            canvas.StrokeColor = Colors.White;
+            canvas.StrokeSize = 2f;
+            canvas.DrawLine(cx, yTop + 3f, cx, yBot - 3f);
+            // Ok başları
+            canvas.DrawLine(cx - 6f, yTop + 10f, cx, yTop + 3f);
+            canvas.DrawLine(cx + 6f, yTop + 10f, cx, yTop + 3f);
+            canvas.DrawLine(cx - 6f, yBot - 10f, cx, yBot - 3f);
+            canvas.DrawLine(cx + 6f, yBot - 10f, cx, yBot - 3f);
+
+            double hCm = (Math.Max(1.0, (yBotNorm - yTopNorm) * _rectH) / _ppm) / 10.0;
+            const float bw = 96f;
+            const float bh = 26f;
+            var badgeRect = new RectF(cx - bw * 0.5f, cy - bh * 0.5f, bw, bh);
+            canvas.FillColor = Color.FromArgb("#E6065F46");
+            canvas.FillRoundedRectangle(badgeRect, 13f);
+            canvas.StrokeColor = Color.FromArgb("#34D399");
+            canvas.StrokeSize = 1.8f;
+            canvas.DrawRoundedRectangle(badgeRect, 13f);
+            canvas.FontColor = Colors.White;
+            canvas.FontSize = 13f;
+            canvas.DrawString($"H = {hCm:0.00} cm", badgeRect, HorizontalAlignment.Center, VerticalAlignment.Center);
+        }
+
+        private static void DrawCaliperHandle(ICanvas canvas, float cx, float cy, string label, Color accent, bool active)
+        {
+            float bw = active ? 76f : 68f;
+            float bh = active ? 28f : 24f;
+            var rect = new RectF(cx - bw * 0.5f, cy - bh * 0.5f, bw, bh);
+            canvas.FillColor = Color.FromArgb("#EE0F172A");
+            canvas.FillRoundedRectangle(rect, bh * 0.5f);
+            canvas.StrokeColor = accent;
+            canvas.StrokeSize = active ? 3f : 2f;
+            canvas.DrawRoundedRectangle(rect, bh * 0.5f);
+            canvas.FontColor = Colors.White;
+            canvas.FontSize = 11.5f;
+            canvas.DrawString(label, rect, HorizontalAlignment.Center, VerticalAlignment.Center);
         }
 
         private double EdgeCm(int i, int j)

@@ -552,6 +552,120 @@ class TestP0VisionAndAruco(unittest.TestCase):
         self.assertAlmostEqual(res["length"], l_cm, delta=1.5)
         self.assertAlmostEqual(res["height"], h_cm, delta=1.2)
 
+    def test_v8_depth_and_top_prior_and_edge_clamp(self):
+        """
+        Fikir 1+2+4 regresyonu:
+        1) DepthAnythingEstimator lokal ONNX modeli yüklenip derinlik haritası üretmeli.
+        2) Marker sağ kenarda (w-1, h-1) iken _run_marker_anchored_grabcut_mask IndexError vermemeli.
+        3) Yan canlı tespitte üst çekim (W, L) kılavuzu (expected_horiz_cm) ve küçük kart uyarısı çalışmalı.
+        """
+        from app.services.depth_service import DepthAnythingEstimator
+
+        depth_est = DepthAnythingEstimator.get_instance()
+        self.assertTrue(depth_est.is_available(), "Depth Anything V2 Small ONNX yüklü olmalıdır.")
+
+        # 1) Sağ kenarda IndexError regresyonu (bugünkü task-736.log satır 21)
+        dummy_bgr = np.full((600, 800, 3), (120, 150, 180), dtype=np.uint8)
+        dummy_valid = np.full((600, 800), 255, dtype=np.uint8)
+        dummy_card = np.zeros((600, 800), dtype=np.uint8)
+        dummy_card[540:600, 740:800] = 255
+        # Hata fırlatmadan çalışmalı
+        DualAngleDimensionEngine._run_marker_anchored_grabcut_mask(
+            dummy_bgr, dummy_valid, dummy_card, np.array([200.0, 128.0, 128.0], dtype=np.float32),
+            marker_center=(799, 599), is_side_view=False,
+        )
+
+        # 2) Derinlik haritası üretimi
+        dmap = depth_est.predict_depth_map(dummy_bgr)
+        self.assertIsNotNone(dmap)
+        self.assertEqual(dmap.shape, (600, 800))
+
+        # 3) Yan canlı tespitte expected_horiz_cm kılavuzu
+        ppm = 2.5
+        side_img = np.full((700, 1000, 3), (85, 92, 98), dtype=np.uint8)
+        cv2.rectangle(side_img, (0, 470), (1000, 700), (200, 205, 208), -1)
+        bw, bh = int(round(21.5 * 10 * ppm)), int(round(5.0 * 10 * ppm))
+        sx0, sy0 = 220, 475 - bh
+        cv2.rectangle(side_img, (sx0, sy0), (sx0 + bw, sy0 + bh), (112, 148, 186), -1)
+        m_px = int(round(20.0 * ppm))
+        qz = int(round(4.0 * ppm))
+        m_bgr = BarcodeAndQRService.render_aruco_marker_bgr(marker_id=2, side_px=m_px)
+        mx_s = sx0 + bw // 2 - m_px // 2
+        my_s = sy0 + bh // 2 - m_px // 2
+        cv2.rectangle(side_img, (mx_s - qz, my_s - qz), (mx_s + m_px + qz, my_s + m_px + qz), (248, 248, 248), -1)
+        side_img[my_s : my_s + m_px, mx_s : mx_s + m_px] = m_bgr
+
+        eng = DualAngleDimensionEngine(marker_size_mm=50.0, expected_marker_id=0)
+        live = eng.live_detect_frame(
+            side_img,
+            is_side_view=True,
+            marker_on_product=True,
+            expected_horiz_cm=(14.5, 21.5),
+        )
+        self.assertTrue(live["marker_detected"])
+        self.assertEqual(live["marker_id"], 2)
+        self.assertTrue(live["product_detected"])
+        self.assertAlmostEqual(live["estimated_primary_cm"], 5.0, delta=1.5)
+        self.assertAlmostEqual(live["estimated_secondary_cm"], 21.5, delta=2.0)
+
+    def test_v9_crooked_aruco_35deg_on_side_view(self):
+        """
+        Yan çekimde ArUco etiketi kutuya 35° yamuk yapıştırılsa bile:
+        - Yeşil kutu ArUco açısına göre şişmemeli, kutunun kendi yatay/dikey kenarına oturmalı
+        - Yükseklik (H) ve yatay genişlik doğru ayrılmalı.
+        """
+        ppm = 2.6
+        side_img = np.full((720, 1080, 3), (82, 88, 96), dtype=np.uint8)
+        cv2.rectangle(side_img, (0, 500), (1080, 720), (195, 202, 208), -1)
+        bw, bh = int(round(22.0 * 10 * ppm)), int(round(8.0 * 10 * ppm))
+        sx0, sy0 = 240, 504 - bh
+        cv2.rectangle(side_img, (sx0, sy0), (sx0 + bw, sy0 + bh), (118, 152, 188), -1)
+
+        # 30mm ArUco kartını (ID #1) 35° döndürerek kutunun ortasına yamuk yapıştır
+        m_px = int(round(30.0 * ppm))
+        qz = int(round(6.0 * ppm))
+        card_side = m_px + 2 * qz
+        card = np.full((card_side, card_side, 3), 248, dtype=np.uint8)
+        card[qz : qz + m_px, qz : qz + m_px] = BarcodeAndQRService.render_aruco_marker_bgr(marker_id=1, side_px=m_px)
+        pad = card_side
+        canvas = np.zeros((card_side + 2 * pad, card_side + 2 * pad, 3), dtype=np.uint8)
+        mask_c = np.zeros((card_side + 2 * pad, card_side + 2 * pad), dtype=np.uint8)
+        canvas[pad : pad + card_side, pad : pad + card_side] = card
+        mask_c[pad : pad + card_side, pad : pad + card_side] = 255
+        ctr = (canvas.shape[1] / 2.0, canvas.shape[0] / 2.0)
+        rot_m = cv2.getRotationMatrix2D(ctr, 35.0, 1.0)
+        rot_card = cv2.warpAffine(canvas, rot_m, (canvas.shape[1], canvas.shape[0]), flags=cv2.INTER_LINEAR)
+        rot_mask = cv2.warpAffine(mask_c, rot_m, (canvas.shape[1], canvas.shape[0]), flags=cv2.INTER_NEAREST)
+
+        box_cx = sx0 + bw // 2
+        box_cy = sy0 + bh // 2
+        rh, rw = rot_card.shape[:2]
+        x0 = box_cx - rw // 2
+        y0 = box_cy - rh // 2
+        roi = side_img[y0 : y0 + rh, x0 : x0 + rw]
+        roi[rot_mask > 0] = rot_card[rot_mask > 0]
+
+        eng = DualAngleDimensionEngine(marker_size_mm=50.0, expected_marker_id=0)
+        live = eng.live_detect_frame(
+            side_img,
+            is_side_view=True,
+            marker_on_product=True,
+            expected_horiz_cm=(15.0, 22.0),
+        )
+        self.assertTrue(live["marker_detected"])
+        self.assertEqual(live["marker_id"], 1)
+        self.assertTrue(live["product_detected"])
+        self.assertAlmostEqual(live["estimated_primary_cm"], 8.0, delta=1.5)
+        self.assertAlmostEqual(live["estimated_secondary_cm"], 22.0, delta=2.0)
+
+        side_res = eng.analyze_side_view(
+            side_img,
+            marker_on_product=True,
+            expected_horiz_cm=(15.0, 22.0),
+        )
+        self.assertAlmostEqual(side_res["height_cm"], 8.0, delta=1.2)
+        self.assertAlmostEqual(side_res["side_horizontal_cm"], 22.0, delta=1.8)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,9 @@ public record CapturedImageResult(
     double? TapNormX = null,
     double? TapNormY = null,
     double? PreviewAspect = null,
-    bool MarkerOnProduct = true)
+    bool MarkerOnProduct = true,
+    double? EstimatedPrimaryCm = null,
+    double? EstimatedSecondaryCm = null)
 {
     public bool IsSuccess => Bytes.Length > 0 && string.IsNullOrEmpty(ErrorMessage);
 }

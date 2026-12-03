@@ -14,6 +14,7 @@ venv/
 *.sqlite3
 uretilen_kodlar/
 models/*.onnx
+models/*.onnx_data
 
 # .NET MAUI / Visual Studio
 .vs/

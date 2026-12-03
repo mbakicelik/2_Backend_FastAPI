@@ -6,7 +6,7 @@ using SmartWarehouse.Client.ViewModels;
 
 namespace SmartWarehouse.Client.Views;
 
-public class BoxPackingPage : ContentPage
+public class BoxPackingPage : ContentPage, ITabActivatable
 {
     private readonly BoxPackingViewModel _vm;
     private readonly IFileLoggerService _logger;
@@ -148,13 +148,13 @@ public class BoxPackingPage : ContentPage
             if (!granted)
             {
                 _vm.StatusMessage = permError ?? "Kamera izni gerekli.";
-                await DisplayAlertAsync("Kamera İzni", _vm.StatusMessage, "Tamam");
+                await AppModalNav.DisplayAlertAsync("Kamera İzni", _vm.StatusMessage, "Tamam");
                 return;
             }
 
             var mode = isBoxQr ? BarcodeScanMode.QrCode : BarcodeScanMode.Ean13;
             var modal = new LiveBarcodeScannerPage(isBoxQr ? "Koli QR Tara" : "Ürün EAN-13 Tara", mode);
-            await Navigation.PushModalAsync(modal);
+            await AppModalNav.PushModalAsync(modal);
             var code = await modal.WaitForCodeAsync();
             if (!string.IsNullOrWhiteSpace(code))
             {
@@ -177,17 +177,22 @@ public class BoxPackingPage : ContentPage
         }
     }
 
-    protected override async void OnAppearing()
+    public async System.Threading.Tasks.Task OnTabActivatedAsync()
     {
-        base.OnAppearing();
         try
         {
             await _vm.InitializeDataAsync();
         }
         catch (Exception ex)
         {
-            _logger.Error("BoxPackingPage.OnAppearing hatası", ex);
+            _logger.Error("BoxPackingPage.OnTabActivated hatası", ex);
             _vm.StatusMessage = $"Koli ve ürün listesi yüklenemedi: {ex.Message}";
         }
+    }
+
+    protected override async void OnAppearing()
+    {
+        base.OnAppearing();
+        await OnTabActivatedAsync();
     }
 }

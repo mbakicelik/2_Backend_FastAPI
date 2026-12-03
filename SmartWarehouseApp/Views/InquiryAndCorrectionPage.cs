@@ -149,13 +149,13 @@ public class InquiryAndCorrectionPage : ContentPage
             if (!granted)
             {
                 _vm.StatusMessage = permError ?? "Kamera izni gerekli.";
-                await DisplayAlertAsync("Kamera İzni", _vm.StatusMessage, "Tamam");
+                await AppModalNav.DisplayAlertAsync("Kamera İzni", _vm.StatusMessage, "Tamam");
                 return;
             }
 
             var mode = isBoxQr ? BarcodeScanMode.QrCode : BarcodeScanMode.Ean13;
             var modal = new LiveBarcodeScannerPage(isBoxQr ? "Koli QR Sorgula" : "Ürün EAN-13 Sorgula", mode);
-            await Navigation.PushModalAsync(modal);
+            await AppModalNav.PushModalAsync(modal);
             var code = await modal.WaitForCodeAsync();
             if (string.IsNullOrWhiteSpace(code)) return;
 

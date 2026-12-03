@@ -175,23 +175,65 @@ public class LiveBarcodeScannerPage : ContentPage
             LineBreakMode = LineBreakMode.WordWrap
         };
 
-        var torchBtn = UiComponents.StyledButton("Fener: Kapalı", Color.FromArgb("#334155"), height: 42, fontSize: 13);
-        torchBtn.Clicked += (_, _) =>
+        var torchLbl = new Label
         {
-            _reader.IsTorchOn = !_reader.IsTorchOn;
-            torchBtn.Text = _reader.IsTorchOn ? "Fener: Açık" : "Fener: Kapalı";
-            torchBtn.BackgroundColor = _reader.IsTorchOn ? UiComponents.Amber : Color.FromArgb("#334155");
+            Text = "⚡ Fener",
+            FontSize = 12.5,
+            FontAttributes = FontAttributes.Bold,
+            TextColor = Colors.White,
+            HorizontalTextAlignment = TextAlignment.Center,
+            VerticalTextAlignment = TextAlignment.Center
         };
+        var torchPill = new Border
+        {
+            HeightRequest = 42,
+            BackgroundColor = Color.FromArgb("#1E293B"),
+            Stroke = Color.FromArgb("#475569"),
+            StrokeThickness = 1,
+            StrokeShape = new RoundRectangle { CornerRadius = 21 },
+            Content = torchLbl
+        };
+        var torchTap = new TapGestureRecognizer();
+        torchTap.Tapped += (_, _) =>
+        {
+            UiComponents.TryHapticClick();
+            _reader.IsTorchOn = !_reader.IsTorchOn;
+            torchLbl.Text = _reader.IsTorchOn ? "⚡ Fener Açık" : "⚡ Fener";
+            torchPill.BackgroundColor = _reader.IsTorchOn ? UiComponents.Amber : Color.FromArgb("#1E293B");
+        };
+        torchPill.GestureRecognizers.Add(torchTap);
 
-        var cancelBtn = UiComponents.StyledButton("Vazgeç", UiComponents.DangerRed, height: 42, fontSize: 13);
-        cancelBtn.Clicked += async (_, _) => await CloseWithResultAsync(null);
+        var cancelPill = new Border
+        {
+            HeightRequest = 42,
+            BackgroundColor = Color.FromArgb("#331E293B"),
+            Stroke = Color.FromArgb("#66E11D48"),
+            StrokeThickness = 1,
+            StrokeShape = new RoundRectangle { CornerRadius = 21 },
+            Content = new Label
+            {
+                Text = "✕ Kapat",
+                FontSize = 12.5,
+                FontAttributes = FontAttributes.Bold,
+                TextColor = Color.FromArgb("#FDA4AF"),
+                HorizontalTextAlignment = TextAlignment.Center,
+                VerticalTextAlignment = TextAlignment.Center
+            }
+        };
+        var cancelTap = new TapGestureRecognizer();
+        cancelTap.Tapped += async (_, _) =>
+        {
+            UiComponents.TryHapticClick();
+            await CloseWithResultAsync(null);
+        };
+        cancelPill.GestureRecognizers.Add(cancelTap);
 
         var card = new Border
         {
-            BackgroundColor = Color.FromArgb("#1E293B"),
-            Stroke = Color.FromArgb("#334155"),
+            BackgroundColor = Color.FromArgb("#131B2E"),
+            Stroke = Color.FromArgb("#243047"),
             StrokeThickness = 1,
-            StrokeShape = new RoundRectangle { CornerRadius = 22 },
+            StrokeShape = new RoundRectangle { CornerRadius = 24 },
             Padding = new Thickness(18, 20),
             Margin = new Thickness(16),
             VerticalOptions = LayoutOptions.Center,
@@ -204,7 +246,7 @@ public class LiveBarcodeScannerPage : ContentPage
                     titleLbl,
                     previewFrame,
                     hintLbl,
-                    UiComponents.TwoColGrid(torchBtn, cancelBtn, spacing: 10)
+                    UiComponents.TwoColGrid(torchPill, cancelPill, spacing: 10)
                 }
             }
         };

@@ -6,7 +6,7 @@ using SmartWarehouse.Client.ViewModels;
 
 namespace SmartWarehouse.Client.Views;
 
-public class BoxTypeManagementPage : ContentPage
+public class BoxTypeManagementPage : ContentPage, ITabActivatable
 {
     private readonly BoxTypeManagementViewModel _vm;
     private readonly IWarehouseApiService _apiService;
@@ -106,19 +106,19 @@ public class BoxTypeManagementPage : ContentPage
             if (!granted)
             {
                 _vm.StatusMessage = permError ?? "Kamera izni verilmedi.";
-                await DisplayAlertAsync("Kamera İzni Gerekli", _vm.StatusMessage, "Tamam");
+                await AppModalNav.DisplayAlertAsync("Kamera İzni Gerekli", _vm.StatusMessage, "Tamam");
                 return;
             }
 
             var topModal = new LiveCameraCapturePage(CameraCaptureStage.TopDownView, _apiService, _logger);
-            await Navigation.PushModalAsync(topModal);
+            await AppModalNav.PushModalAsync(topModal);
             var top = await topModal.WaitForResultAsync();
             if (top != null && top.RequestSystemCameraFallback)
                 top = await CameraMediaHelper.CaptureFromCameraAsync("Koli Üst Görsel", _logger);
             if (top == null || !top.IsSuccess) return;
 
             var sideModal = new LiveCameraCapturePage(CameraCaptureStage.SideProfileView, _apiService, _logger);
-            await Navigation.PushModalAsync(sideModal);
+            await AppModalNav.PushModalAsync(sideModal);
             var side = await sideModal.WaitForResultAsync();
             if (side != null && side.RequestSystemCameraFallback)
                 side = await CameraMediaHelper.CaptureFromCameraAsync("Koli Yan Görsel", _logger);
@@ -133,17 +133,22 @@ public class BoxTypeManagementPage : ContentPage
         }
     }
 
-    protected override async void OnAppearing()
+    public async System.Threading.Tasks.Task OnTabActivatedAsync()
     {
-        base.OnAppearing();
         try
         {
             await _vm.LoadBoxTypesAsync();
         }
         catch (Exception ex)
         {
-            _logger.Error("BoxTypeManagementPage.OnAppearing hatası", ex);
+            _logger.Error("BoxTypeManagementPage.OnTabActivated hatası", ex);
             _vm.StatusMessage = $"Koli tipleri yüklenemedi: {ex.Message}";
         }
+    }
+
+    protected override async void OnAppearing()
+    {
+        base.OnAppearing();
+        await OnTabActivatedAsync();
     }
 }

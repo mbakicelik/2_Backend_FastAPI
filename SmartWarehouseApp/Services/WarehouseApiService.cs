@@ -14,7 +14,7 @@ namespace SmartWarehouse.Client.Services;
 public interface IWarehouseApiService
 {
     Task<HealthCheckResponseDto> CheckHealthAsync(CancellationToken ct = default);
-    Task<LiveDetectResponseDto?> LiveDetectFrameAsync(byte[] frameJpeg, bool isSideView, double? tapX = null, double? tapY = null, bool markerOnProduct = true, CancellationToken ct = default);
+    Task<LiveDetectResponseDto?> LiveDetectFrameAsync(byte[] frameJpeg, bool isSideView, double? tapX = null, double? tapY = null, bool markerOnProduct = true, double? expectedHorizCm1 = null, double? expectedHorizCm2 = null, CancellationToken ct = default);
     Task<DualAngleMeasureResponseDto> MeasureDualAngleAsync(CapturedImageResult topImage, CapturedImageResult sideImage, CancellationToken ct = default);
     Task<ScanCodeResponseDto> ScanCodeFromImageAsync(CapturedImageResult image, CancellationToken ct = default);
     Task<List<ProductSummaryDto>> GetProductsAsync(CancellationToken ct = default);
@@ -72,6 +72,8 @@ public class WarehouseApiService : IWarehouseApiService
         double? tapX = null,
         double? tapY = null,
         bool markerOnProduct = true,
+        double? expectedHorizCm1 = null,
+        double? expectedHorizCm2 = null,
         CancellationToken ct = default)
     {
         using var content = new MultipartFormDataContent();
@@ -85,6 +87,12 @@ public class WarehouseApiService : IWarehouseApiService
         {
             content.Add(new StringContent(tapX.Value.ToString("0.0000", CultureInfo.InvariantCulture)), "tap_x");
             content.Add(new StringContent(tapY.Value.ToString("0.0000", CultureInfo.InvariantCulture)), "tap_y");
+        }
+
+        if (expectedHorizCm1.HasValue && expectedHorizCm2.HasValue && expectedHorizCm1.Value >= 1.5 && expectedHorizCm2.Value >= 1.5)
+        {
+            content.Add(new StringContent(expectedHorizCm1.Value.ToString("0.00", CultureInfo.InvariantCulture)), "expected_horiz_cm_1");
+            content.Add(new StringContent(expectedHorizCm2.Value.ToString("0.00", CultureInfo.InvariantCulture)), "expected_horiz_cm_2");
         }
 
         using var req = CreateRequest(HttpMethod.Post, "/api/v1/vision/live-detect", content);

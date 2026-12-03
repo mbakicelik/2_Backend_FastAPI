@@ -2,11 +2,11 @@
     xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
     xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml">
 
-    <!-- Modern Endüstriyel Depo Renk Sistemi -->
-    <Color x:Key="Primary">#1E3A5F</Color>
+    <!-- iOS Clean Light / Dark Renk Sistemi -->
+    <Color x:Key="Primary">#1D4ED8</Color>
     <Color x:Key="PrimaryDark">#3B82F6</Color>
     <Color x:Key="PrimaryDarkText">#FFFFFF</Color>
-    <Color x:Key="Secondary">#E2E8F0</Color>
+    <Color x:Key="Secondary">#E5EAF2</Color>
     <Color x:Key="SecondaryDarkText">#CBD5E1</Color>
     <Color x:Key="Tertiary">#0F172A</Color>
 
@@ -14,7 +14,7 @@
     <Color x:Key="Black">Black</Color>
     <Color x:Key="Magenta">#2563EB</Color>
     <Color x:Key="MidnightBlue">#0F172A</Color>
-    <Color x:Key="OffBlack">#0B1120</Color>
+    <Color x:Key="OffBlack">#090E1A</Color>
 
     <Color x:Key="Gray100">#F1F5F9</Color>
     <Color x:Key="Gray200">#E2E8F0</Color>

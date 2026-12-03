@@ -65,6 +65,8 @@ def live_detect_endpoint(
     tap_x: Optional[float] = Form(None),
     tap_y: Optional[float] = Form(None),
     marker_on_product: bool = Form(True),
+    expected_horiz_cm_1: Optional[float] = Form(None),
+    expected_horiz_cm_2: Optional[float] = Form(None),
 ):
     """Canlı kamera ekranında ArUco (mavi) + ürün (yeşil) tespiti ve anlık cm tahmini."""
     settings = get_settings()
@@ -73,14 +75,20 @@ def live_detect_endpoint(
         marker_size_mm=settings.aruco_marker_size_mm,
         expected_marker_id=settings.expected_aruco_id,
         allow_unverified_fallback=settings.allow_unverified_fallback,
-        max_edge_px=840,
+        max_edge_px=720,
     )
     tap_norm = (tap_x, tap_y) if (tap_x is not None and tap_y is not None) else None
+    exp_horiz = (
+        (float(expected_horiz_cm_1), float(expected_horiz_cm_2))
+        if (expected_horiz_cm_1 is not None and expected_horiz_cm_2 is not None and expected_horiz_cm_1 >= 1.5 and expected_horiz_cm_2 >= 1.5)
+        else None
+    )
     return engine.live_detect_frame(
         frame_bgr,
         is_side_view=is_side_view,
         tap_norm=tap_norm,
         marker_on_product=marker_on_product,
+        expected_horiz_cm=exp_horiz,
     )
 
 

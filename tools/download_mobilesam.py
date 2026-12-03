@@ -1,4 +1,4 @@
-"""Lokal MobileSAM (ONNX) encoder ve decoder ağırlıklarını `models/` klasörüne indirir."""
+"""Lokal yapay zeka ONNX ağırlıklarını (MobileSAM + Depth Anything V2 Small) `models/` klasörüne indirir."""
 from __future__ import annotations
 
 import os
@@ -9,6 +9,7 @@ MODELS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file
 FILES = {
     "mobile_sam.encoder.onnx": "https://huggingface.co/aletrn/sam-quantized/resolve/main/machine_learning_models/mobile_sam.encoder.onnx",
     "mobile_sam.decoder.onnx": "https://huggingface.co/aletrn/sam-quantized/resolve/main/machine_learning_models/mobile_sam.decoder.onnx",
+    "depth_anything_v2_small.onnx": "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_int8.onnx",
 }
 
 

@@ -52,6 +52,33 @@ public class LiveDetectionOverlayDrawable : IDrawable
                 canvas.StrokeSize = 2f;
                 canvas.DrawPath(quadPath);
 
+                // Seçenek 2: Yan çekimde üst ve alt yükseklik kenarlarını canlı kumpas çizgisi olarak vurgula
+                if (IsSideView)
+                {
+                    float x0 = (float)det.ProductQuadNorm[0] * w;
+                    float y0 = (float)det.ProductQuadNorm[1] * h;
+                    float x1 = (float)det.ProductQuadNorm[2] * w;
+                    float y1 = (float)det.ProductQuadNorm[3] * h;
+                    float x2 = (float)det.ProductQuadNorm[4] * w;
+                    float y2 = (float)det.ProductQuadNorm[5] * h;
+                    float x3 = (float)det.ProductQuadNorm[6] * w;
+                    float y3 = (float)det.ProductQuadNorm[7] * h;
+
+                    // Parlak ÜST (P0->P1) ve ALT (P3->P2) yükseklik kenarları
+                    canvas.StrokeColor = Color.FromArgb("#F0FDF4");
+                    canvas.StrokeSize = 3.8f;
+                    canvas.StrokeLineCap = LineCap.Round;
+                    canvas.DrawLine(x0, y0, x1, y1);
+                    canvas.DrawLine(x3, y3, x2, y2);
+
+                    // Köşe çentik noktaları (kutu köşelerine kilitlendiğini net gösterir)
+                    canvas.FillColor = Color.FromArgb("#4ADE80");
+                    canvas.FillCircle(x0, y0, 4.5f);
+                    canvas.FillCircle(x1, y1, 4.5f);
+                    canvas.FillCircle(x2, y2, 4.5f);
+                    canvas.FillCircle(x3, y3, 4.5f);
+                }
+
                 // Canlı ölçü etiketi (ürünün üst orta noktasında)
                 if (det.EstimatedPrimaryCm.HasValue)
                 {

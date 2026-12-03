@@ -30,6 +30,7 @@ import cv2
 import numpy as np
 
 from app.services.barcode_service import BarcodeAndQRService
+from app.services.depth_service import DepthAnythingEstimator
 from app.services.mobilesam_service import MobileSamSegmenter
 
 logger = logging.getLogger("smart_warehouse_backend.vision")
@@ -587,8 +588,8 @@ class DualAngleDimensionEngine:
         box_ring = (dil_card > 0) & (small_card == 0) & (inner_valid > 0)
 
         small_lab = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-        mcx = int(round(max(0, min(w - 1, marker_center[0])) * scale))
-        mcy = int(round(max(0, min(h - 1, marker_center[1])) * scale))
+        mcx = max(0, min(sw - 1, int(round(max(0, min(w - 1, marker_center[0])) * scale))))
+        mcy = max(0, min(sh - 1, int(round(max(0, min(h - 1, marker_center[1])) * scale))))
 
         # Kutu yüzeyi halkasındaki renge yakın bağlı pikselleri PR_FGD yap
         box_ring_pts = small_lab[box_ring]
@@ -1286,6 +1287,98 @@ class DualAngleDimensionEngine:
             cleaned[band_rows, :] = 0
         return cleaned
 
+    @staticmethod
+    def _compute_trimmed_side_box(
+        cnt: np.ndarray,
+        rect: Any,
+    ) -> Tuple[np.ndarray, Tuple[int, int, int, int], float, float]:
+        """
+        Yan çekim kutu düzeltmesi (ArUco yapıştırma açısından TAMAMEN bağımsız!):
+        ArUco etiketi kutuya 15-45° yamuk yapıştırılsa bile rect_bgr içindeki ArUco eksenine
+        değil, KUTUNUN KENDİ minAreaRect eksenine hizalanır; bu eksende satır/sütun doluluk
+        kırpmasıyla ince gölge/köşe çıkıntılarını traşlar.
+        Döner: (box_points[4,2], bounding_bbox(x0,y0,w,h), short_px, long_px)
+        """
+        raw_box = cv2.boxPoints(rect).astype(np.float32)
+        (rcx, rcy), (rw, rh), angle = rect
+        xb, yb, wb, hb = cv2.boundingRect(cnt)
+        if rw < 8.0 or rh < 8.0 or wb < 8 or hb < 8:
+            return raw_box, (xb, yb, wb, hb), float(min(rw, rh)), float(max(rw, rh))
+
+        # Konturu yalnızca kendi minAreaRect ekseninde düzleştirip (ArUco açısından bağımsız)
+        # gölge/köşe kuyruklarını %18 doluluk eşiğiyle traşla
+        v1 = raw_box[1] - raw_box[0]
+        v2 = raw_box[2] - raw_box[1]
+        l1 = float(np.linalg.norm(v1))
+        l2 = float(np.linalg.norm(v2))
+        if l1 < 4.0 or l2 < 4.0:
+            return raw_box, (xb, yb, wb, hb), float(min(rw, rh)), float(max(rw, rh))
+
+        e1 = v1 / l1  # kutunun kendi 1. kenar birim vektörü
+        e2 = v2 / l2  # kutunun kendi 2. kenar birim vektörü
+
+        # Konturun dolu iç piksellerini kutu eksenine (u, v) projekte et
+        local = np.zeros((hb, wb), dtype=np.uint8)
+        shifted = cnt - np.array([[[xb, yb]]], dtype=cnt.dtype)
+        cv2.drawContours(local, [shifted], -1, 255, thickness=cv2.FILLED)
+        ys, xs = np.where(local > 0)
+        if len(xs) < 40:
+            return raw_box, (xb, yb, wb, hb), float(min(l1, l2)), float(max(l1, l2))
+
+        dx = (xs.astype(np.float32) + float(xb)) - float(rcx)
+        dy = (ys.astype(np.float32) + float(yb)) - float(rcy)
+        u = dx * e1[0] + dy * e1[1]
+        v = dx * e2[0] + dy * e2[1]
+
+        u_min, u_max = float(u.min()), float(u.max())
+        v_min, v_max = float(v.min()), float(v.max())
+        u_span = max(4.0, u_max - u_min)
+        v_span = max(4.0, v_max - v_min)
+
+        # 1 px çözünürlüklü kutu-ekseni histogramı ile ince kuyrukları temizle
+        n_u = max(8, min(600, int(round(u_span))))
+        n_v = max(8, min(600, int(round(v_span))))
+        u_bins = np.clip(((u - u_min) / u_span * (n_u - 1)).astype(np.int32), 0, n_u - 1)
+        v_bins = np.clip(((v - v_min) / v_span * (n_v - 1)).astype(np.int32), 0, n_v - 1)
+        u_hist = np.bincount(u_bins, minlength=n_u)
+        v_hist = np.bincount(v_bins, minlength=n_v)
+
+        u_thr = max(3, int(round(float(u_hist.max()) * 0.18)))
+        v_thr = max(3, int(round(float(v_hist.max()) * 0.18)))
+        good_u = np.where(u_hist >= u_thr)[0]
+        good_v = np.where(v_hist >= v_thr)[0]
+
+        if len(good_u) >= max(4, int(n_u * 0.45)):
+            tu0 = u_min + (float(good_u[0]) / float(n_u - 1)) * u_span
+            tu1 = u_min + (float(good_u[-1]) / float(n_u - 1)) * u_span
+        else:
+            tu0, tu1 = u_min, u_max
+
+        if len(good_v) >= max(4, int(n_v * 0.45)):
+            tv0 = v_min + (float(good_v[0]) / float(n_v - 1)) * v_span
+            tv1 = v_min + (float(good_v[-1]) / float(n_v - 1)) * v_span
+        else:
+            tv0, tv1 = v_min, v_max
+
+        # Kırpılmış 4 köşeyi tekrar rect_bgr koordinatlarına dönüştür
+        center = np.array([float(rcx), float(rcy)], dtype=np.float32)
+        box_pts = np.array(
+            [
+                center + tu0 * e1 + tv0 * e2,
+                center + tu1 * e1 + tv0 * e2,
+                center + tu1 * e1 + tv1 * e2,
+                center + tu0 * e1 + tv1 * e2,
+            ],
+            dtype=np.float32,
+        )
+        tl1 = max(4.0, float(tu1 - tu0))
+        tl2 = max(4.0, float(tv1 - tv0))
+        bx0 = int(math.floor(float(box_pts[:, 0].min())))
+        by0 = int(math.floor(float(box_pts[:, 1].min())))
+        bx1 = int(math.ceil(float(box_pts[:, 0].max())))
+        by1 = int(math.ceil(float(box_pts[:, 1].max())))
+        return box_pts, (bx0, by0, max(4, bx1 - bx0), max(4, by1 - by0)), float(min(tl1, tl2)), float(max(tl1, tl2))
+
     @classmethod
     def _extract_product_contour(
         cls,
@@ -1300,6 +1393,8 @@ class DualAngleDimensionEngine:
         natural_bgr: Optional[np.ndarray] = None,
         raw_marker_bbox: Optional[Tuple[int, int, int, int]] = None,
         tap_nat_xy: Optional[Tuple[float, float]] = None,
+        raw_marker_corners: Optional[np.ndarray] = None,
+        expected_horiz_cm: Optional[Tuple[float, float]] = None,
     ) -> Tuple[Dict[str, Any], List[str]]:
         """
         Rektifiye görüntüde ürünü tespit eder.
@@ -1347,134 +1442,259 @@ class DualAngleDimensionEngine:
 
         masks: List[Tuple[str, np.ndarray]] = []
         delta_e_map: Optional[np.ndarray] = None
-
-        # Yöntem 1: Uyarlamalı renk mesafesi (sentetik beyaz/koyu zeminde tam piksel doğruluğu)
-        color_thresh = min(65.0, max(18.0, 2.5 * bgr_mad))
-        diff = np.linalg.norm(work_bgr.astype(np.float32) - bg_bgr.astype(np.float32), axis=2)
-        color_mask = (diff > color_thresh).astype(np.uint8) * 255
-        color_mask[valid_mask == 0] = 0
-        color_mask[excluded_mask > 0] = 0
-        color_mask = cv2.morphologyEx(color_mask, cv2.MORPH_CLOSE, kernel, iterations=2)
-        if marker_on_product and card_mask is not None:
-            color_mask = cls._keep_marker_connected_filled(color_mask, card_mask, marker_center, kernel)
-        masks.append(("color_diff", color_mask))
-
-        # Yöntem 2: Gri tonlama + Otsu
-        gray = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2GRAY)
-        filtered = cv2.GaussianBlur(gray, (5 if is_real_world else 3, 5 if is_real_world else 3), 0)
-        _, otsu_inv = cv2.threshold(filtered, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-        _, otsu_norm = cv2.threshold(filtered, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        otsu_mask = otsu_inv if bg_gray > 127 else otsu_norm
-        otsu_mask[valid_mask == 0] = 0
-        otsu_mask[excluded_mask > 0] = 0
-        otsu_mask = cv2.morphologyEx(otsu_mask, cv2.MORPH_CLOSE, kernel, iterations=1)
-        if marker_on_product and card_mask is not None:
-            otsu_mask = cls._keep_marker_connected_filled(otsu_mask, card_mask, marker_center, kernel)
-        masks.append(("otsu", otsu_mask))
-
-        # Yöntem 3: Kenar tabanlı (Canny + morfolojik kapama)
-        edges = cv2.Canny(filtered, 35 if is_real_world else 30, 115 if is_real_world else 110)
-        edges[valid_mask == 0] = 0
-        edges[excluded_mask > 0] = 0
-        edge_mask = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=3)
-        if marker_on_product and card_mask is not None:
-            edge_mask = cls._keep_marker_connected_filled(edge_mask, card_mask, marker_center, kernel)
-        masks.append(("canny", edge_mask))
-
-        # Gerçek dünya fotoğraflarında gelişmiş çoklu segmentasyon havuzu
         local_delta_e_map: Optional[np.ndarray] = None
-        if tap_rect_xy is not None:
-            gc_tap = cls._run_tap_seeded_grabcut_mask(
-                image_bgr, valid_mask, excluded_mask, tap_rect_xy,
-                marker_card_mask=card_mask if marker_on_product else None,
-            )
-            if gc_tap is not None:
-                masks.append(("grabcut_tap", gc_tap))
+        fast_sam_handled = False
 
-        if marker_on_product and card_mask is not None:
-            # Dış çerçeveden (masa/duvar) baskın arka plan LAB rengini çıkar (marker halkasını KARIŞTIRMA!)
-            erode_px = max(6, int(round(min(img_h, img_w) * 0.045)))
-            bk = cv2.getStructuringElement(cv2.MORPH_RECT, (erode_px * 2 + 1, erode_px * 2 + 1))
-            b_inner = cv2.erode(valid_mask, bk)
-            b_samples = image_bgr[(valid_mask > 0) & (b_inner == 0) & (card_mask == 0)]
-            if len(b_samples) < 60:
-                b_samples = image_bgr[(valid_mask > 0) & (card_mask == 0)]
-            b_step = max(1, len(b_samples) // 1600)
-            b_lab_pts = cv2.cvtColor(b_samples[::b_step].reshape(-1, 1, 3), cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
-            if len(b_lab_pts) >= 40:
-                cv2.setRNGSeed(42)
-                criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 15, 1.0)
-                _, b_lbls, b_ctrs = cv2.kmeans(b_lab_pts, 2, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
-                dom_i = int(np.argmax(np.bincount(b_lbls.reshape(-1), minlength=2)))
-                border_dom_lab = b_ctrs[dom_i].astype(np.float32)
-                dom_pts = b_lab_pts[b_lbls.reshape(-1) == dom_i]
-            else:
-                border_dom_lab = np.median(b_lab_pts, axis=0).astype(np.float32)
-                dom_pts = b_lab_pts
-            b_diff = dom_pts - border_dom_lab
-            border_dom_mad = float(np.median(np.sqrt(0.65 * b_diff[:, 0] ** 2 + 1.35 * b_diff[:, 1] ** 2 + 1.35 * b_diff[:, 2] ** 2)))
-
-            lab_box_mask, delta_e_map = cls._build_lab_color_mask(
-                image_bgr, valid_mask, excluded_mask, border_dom_lab, border_dom_mad, kernel
-            )
-            lab_box_mask = cls._keep_marker_connected_filled(lab_box_mask, card_mask, marker_center, kernel)
-            masks.append(("box_lab_diff", lab_box_mask))
-
-            gc_anchor = cls._run_marker_anchored_grabcut_mask(
-                image_bgr, valid_mask, card_mask, border_dom_lab, marker_center, is_side_view=is_side_view
-            )
-            if gc_anchor is not None:
-                masks.append(("marker_anchored_gc", gc_anchor))
-
-            lab_edge_mask = cls._build_lab_edge_filled_mask(image_bgr, valid_mask, excluded_mask, kernel)
-            lab_edge_mask = cls._keep_marker_connected_filled(lab_edge_mask, card_mask, marker_center, kernel)
-            masks.append(("lab_edges", lab_edge_mask))
-        elif is_real_world:
-            dom_lab, dom_mad = cls._estimate_dominant_surface_lab(image_bgr, valid_mask, excluded_mask)
-            lab_mask, delta_e_map = cls._build_lab_color_mask(
-                image_bgr, valid_mask, excluded_mask, dom_lab, dom_mad, kernel
-            )
-            masks.append(("lab_color", lab_mask))
-
-            # ArUco kartının hemen çevresindeki yerel masa yüzeyi rengine göre segmentasyon
-            marker_surf = cls._estimate_marker_ring_surface_lab(image_bgr, valid_mask, excluded_mask)
-            if marker_surf is not None:
-                m_lab, m_mad = marker_surf
-                local_mask, local_delta_e_map = cls._build_lab_color_mask(
-                    image_bgr, valid_mask, excluded_mask, m_lab, m_mad, kernel
+        # Seçenek 1 — Hızlı Canlı Mod (fast_mode):
+        # Canlı önizlemede MobileSAM hazırsa ve doğrudan sorgulanabiliyorsa (marker_on_product veya tap),
+        # önce hafifletilmiş MobileSAM'i çalıştır; geçerli maske çıkarsa 6 yavaş klasik/GrabCut
+        # yöntemini tamamen atla (~2.2 sn -> ~0.85 sn!).
+        if (
+            fast_mode
+            and (is_real_world or marker_on_product or tap_rect_xy is not None)
+            and (marker_on_product or tap_nat_xy is not None)
+        ):
+            sam = MobileSamSegmenter.get_instance()
+            H_shifted = marker_info.get("H_shifted")
+            if sam.is_available() and natural_bgr is not None and raw_marker_bbox is not None and H_shifted is not None:
+                sam_nat_masks = sam.segment_on_natural_image(
+                    natural_bgr=natural_bgr,
+                    raw_marker_bbox=raw_marker_bbox,
+                    marker_on_product=marker_on_product,
+                    is_side_view=is_side_view,
+                    tap_nat_xy=tap_nat_xy,
+                    fallback_pos_xy=None,
+                    raw_marker_corners=raw_marker_corners,
+                    extra_neg_points=None,
+                    fast_mode=True,
                 )
-                masks.append(("local_surface", local_mask))
+                sam_rect_by_name: Dict[str, np.ndarray] = {}
+                for sam_name, sam_nat_mask in sam_nat_masks:
+                    sam_rect = cv2.warpPerspective(
+                        sam_nat_mask,
+                        H_shifted,
+                        (img_w, img_h),
+                        flags=cv2.INTER_NEAREST,
+                        borderMode=cv2.BORDER_CONSTANT,
+                        borderValue=0,
+                    )
+                    sam_rect[valid_mask == 0] = 0
+                    if marker_on_product and card_mask is not None:
+                        if float(np.count_nonzero(sam_rect)) > valid_area * 0.62:
+                            continue
+                        sam_rect_by_name[sam_name] = sam_rect
+                        sam_rect = cls._keep_marker_connected_filled(sam_rect, card_mask, marker_center, kernel)
+                    else:
+                        sam_rect[excluded_mask > 0] = 0
+                    if int(np.count_nonzero(sam_rect)) >= int(min_area):
+                        masks.append((sam_name, sam_rect))
+
+                if (
+                    marker_on_product
+                    and card_mask is not None
+                    and "mobilesam_left" in sam_rect_by_name
+                    and "mobilesam_right" in sam_rect_by_name
+                ):
+                    m_l = sam_rect_by_name["mobilesam_left"]
+                    m_r = sam_rect_by_name["mobilesam_right"]
+                    if float(np.count_nonzero(m_l)) < valid_area * 0.42 and float(np.count_nonzero(m_r)) < valid_area * 0.42:
+                        lr_u = cv2.bitwise_or(m_l, m_r)
+                        if float(np.count_nonzero(lr_u)) < valid_area * 0.62:
+                            lr_u = cls._keep_marker_connected_filled(lr_u, card_mask, marker_center, kernel)
+                            masks.append(("mobilesam_lr_union", lr_u))
+
+                if masks:
+                    fast_sam_handled = True
+                    # ~12 ms hızlı LAB renk-farkı maskesini de ekle (GrabCut/Canny/Otsu/Edge atlanır);
+                    # tek renkli veya keskin kenarlı kutularda MobileSAM'i anında doğrular/tamamlar.
+                    if marker_on_product and card_mask is not None:
+                        erode_px = max(6, int(round(min(img_h, img_w) * 0.045)))
+                        bk = cv2.getStructuringElement(cv2.MORPH_RECT, (erode_px * 2 + 1, erode_px * 2 + 1))
+                        b_inner = cv2.erode(valid_mask, bk)
+                        b_samples = image_bgr[(valid_mask > 0) & (b_inner == 0) & (card_mask == 0)]
+                        if len(b_samples) < 60:
+                            b_samples = image_bgr[(valid_mask > 0) & (card_mask == 0)]
+                        if len(b_samples) >= 20:
+                            b_step = max(1, len(b_samples) // 800)
+                            b_lab_pts = cv2.cvtColor(b_samples[::b_step].reshape(-1, 1, 3), cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+                            if len(b_lab_pts) >= 40:
+                                cv2.setRNGSeed(42)
+                                criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 12, 1.0)
+                                _, b_lbls, b_ctrs = cv2.kmeans(b_lab_pts, 2, None, criteria, 2, cv2.KMEANS_PP_CENTERS)
+                                dom_i = int(np.argmax(np.bincount(b_lbls.reshape(-1), minlength=2)))
+                                border_dom_lab = b_ctrs[dom_i].astype(np.float32)
+                                dom_pts = b_lab_pts[b_lbls.reshape(-1) == dom_i]
+                            else:
+                                border_dom_lab = np.median(b_lab_pts, axis=0).astype(np.float32)
+                                dom_pts = b_lab_pts
+                            b_diff = dom_pts - border_dom_lab
+                            border_dom_mad = float(np.median(np.sqrt(0.65 * b_diff[:, 0] ** 2 + 1.35 * b_diff[:, 1] ** 2 + 1.35 * b_diff[:, 2] ** 2)))
+                            lab_box_mask, delta_e_map = cls._build_lab_color_mask(
+                                image_bgr, valid_mask, excluded_mask, border_dom_lab, border_dom_mad, kernel
+                            )
+                            lab_box_mask = cls._keep_marker_connected_filled(lab_box_mask, card_mask, marker_center, kernel)
+                            masks.append(("box_lab_diff", lab_box_mask))
+
+        if not fast_sam_handled:
+            # Yöntem 1: Uyarlamalı renk mesafesi (sentetik beyaz/koyu zeminde tam piksel doğruluğu)
+            color_thresh = min(65.0, max(18.0, 2.5 * bgr_mad))
+            diff = np.linalg.norm(work_bgr.astype(np.float32) - bg_bgr.astype(np.float32), axis=2)
+            color_mask = (diff > color_thresh).astype(np.uint8) * 255
+            color_mask[valid_mask == 0] = 0
+            color_mask[excluded_mask > 0] = 0
+            color_mask = cv2.morphologyEx(color_mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+            if marker_on_product and card_mask is not None:
+                color_mask = cls._keep_marker_connected_filled(color_mask, card_mask, marker_center, kernel)
+            masks.append(("color_diff", color_mask))
+
+            # Yöntem 2: Gri tonlama + Otsu
+            gray = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2GRAY)
+            filtered = cv2.GaussianBlur(gray, (5 if is_real_world else 3, 5 if is_real_world else 3), 0)
+            _, otsu_inv = cv2.threshold(filtered, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            _, otsu_norm = cv2.threshold(filtered, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            otsu_mask = otsu_inv if bg_gray > 127 else otsu_norm
+            otsu_mask[valid_mask == 0] = 0
+            otsu_mask[excluded_mask > 0] = 0
+            otsu_mask = cv2.morphologyEx(otsu_mask, cv2.MORPH_CLOSE, kernel, iterations=1)
+            if marker_on_product and card_mask is not None:
+                otsu_mask = cls._keep_marker_connected_filled(otsu_mask, card_mask, marker_center, kernel)
+            masks.append(("otsu", otsu_mask))
+
+            # Yöntem 3: Kenar tabanlı (Canny + morfolojik kapama)
+            edges = cv2.Canny(filtered, 35 if is_real_world else 30, 115 if is_real_world else 110)
+            edges[valid_mask == 0] = 0
+            edges[excluded_mask > 0] = 0
+            edge_mask = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=3)
+            if marker_on_product and card_mask is not None:
+                edge_mask = cls._keep_marker_connected_filled(edge_mask, card_mask, marker_center, kernel)
+            masks.append(("canny", edge_mask))
+
+            # Gerçek dünya fotoğraflarında gelişmiş çoklu segmentasyon havuzu
+            if tap_rect_xy is not None:
+                gc_tap = cls._run_tap_seeded_grabcut_mask(
+                    image_bgr, valid_mask, excluded_mask, tap_rect_xy,
+                    marker_card_mask=card_mask if marker_on_product else None,
+                )
+                if gc_tap is not None:
+                    masks.append(("grabcut_tap", gc_tap))
+
+            if marker_on_product and card_mask is not None:
+                # Dış çerçeveden (masa/duvar) baskın arka plan LAB rengini çıkar (marker halkasını KARIŞTIRMA!)
+                erode_px = max(6, int(round(min(img_h, img_w) * 0.045)))
+                bk = cv2.getStructuringElement(cv2.MORPH_RECT, (erode_px * 2 + 1, erode_px * 2 + 1))
+                b_inner = cv2.erode(valid_mask, bk)
+                b_samples = image_bgr[(valid_mask > 0) & (b_inner == 0) & (card_mask == 0)]
+                if len(b_samples) < 60:
+                    b_samples = image_bgr[(valid_mask > 0) & (card_mask == 0)]
+                b_step = max(1, len(b_samples) // 1600)
+                b_lab_pts = cv2.cvtColor(b_samples[::b_step].reshape(-1, 1, 3), cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+                if len(b_lab_pts) >= 40:
+                    cv2.setRNGSeed(42)
+                    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 15, 1.0)
+                    _, b_lbls, b_ctrs = cv2.kmeans(b_lab_pts, 2, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
+                    dom_i = int(np.argmax(np.bincount(b_lbls.reshape(-1), minlength=2)))
+                    border_dom_lab = b_ctrs[dom_i].astype(np.float32)
+                    dom_pts = b_lab_pts[b_lbls.reshape(-1) == dom_i]
+                else:
+                    border_dom_lab = np.median(b_lab_pts, axis=0).astype(np.float32)
+                    dom_pts = b_lab_pts
+                b_diff = dom_pts - border_dom_lab
+                border_dom_mad = float(np.median(np.sqrt(0.65 * b_diff[:, 0] ** 2 + 1.35 * b_diff[:, 1] ** 2 + 1.35 * b_diff[:, 2] ** 2)))
+
+                lab_box_mask, delta_e_map = cls._build_lab_color_mask(
+                    image_bgr, valid_mask, excluded_mask, border_dom_lab, border_dom_mad, kernel
+                )
+                lab_box_mask = cls._keep_marker_connected_filled(lab_box_mask, card_mask, marker_center, kernel)
+                masks.append(("box_lab_diff", lab_box_mask))
+
+                gc_anchor = cls._run_marker_anchored_grabcut_mask(
+                    image_bgr, valid_mask, card_mask, border_dom_lab, marker_center, is_side_view=is_side_view
+                )
+                if gc_anchor is not None:
+                    masks.append(("marker_anchored_gc", gc_anchor))
+
+                lab_edge_mask = cls._build_lab_edge_filled_mask(image_bgr, valid_mask, excluded_mask, kernel)
+                lab_edge_mask = cls._keep_marker_connected_filled(lab_edge_mask, card_mask, marker_center, kernel)
+                masks.append(("lab_edges", lab_edge_mask))
+            elif is_real_world:
+                dom_lab, dom_mad = cls._estimate_dominant_surface_lab(image_bgr, valid_mask, excluded_mask)
+                lab_mask, delta_e_map = cls._build_lab_color_mask(
+                    image_bgr, valid_mask, excluded_mask, dom_lab, dom_mad, kernel
+                )
+                masks.append(("lab_color", lab_mask))
+
+                # ArUco kartının hemen çevresindeki yerel masa yüzeyi rengine göre segmentasyon
+                marker_surf = cls._estimate_marker_ring_surface_lab(image_bgr, valid_mask, excluded_mask)
+                if marker_surf is not None:
+                    m_lab, m_mad = marker_surf
+                    local_mask, local_delta_e_map = cls._build_lab_color_mask(
+                        image_bgr, valid_mask, excluded_mask, m_lab, m_mad, kernel
+                    )
+                    masks.append(("local_surface", local_mask))
+                    if not fast_mode:
+                        gc_local = cls._run_guided_grabcut_mask(image_bgr, valid_mask, excluded_mask, local_delta_e_map)
+                        if gc_local is not None:
+                            masks.append(("grabcut_local", gc_local))
+
+                lab_edge_mask = cls._build_lab_edge_filled_mask(image_bgr, valid_mask, excluded_mask, kernel)
+                masks.append(("lab_edges", lab_edge_mask))
+
                 if not fast_mode:
-                    gc_local = cls._run_guided_grabcut_mask(image_bgr, valid_mask, excluded_mask, local_delta_e_map)
-                    if gc_local is not None:
-                        masks.append(("grabcut_local", gc_local))
+                    gc_guided = cls._run_guided_grabcut_mask(image_bgr, valid_mask, excluded_mask, delta_e_map)
+                    if gc_guided is not None:
+                        masks.append(("grabcut_guided", gc_guided))
 
-            lab_edge_mask = cls._build_lab_edge_filled_mask(image_bgr, valid_mask, excluded_mask, kernel)
-            masks.append(("lab_edges", lab_edge_mask))
+                if not fast_mode or tap_rect_xy is None:
+                    gc_sal = cls._run_saliency_roi_grabcut_mask(image_bgr, valid_mask, excluded_mask, marker_info)
+                    if gc_sal is not None:
+                        masks.append(("saliency_roi", gc_sal))
 
-            if not fast_mode:
-                gc_guided = cls._run_guided_grabcut_mask(image_bgr, valid_mask, excluded_mask, delta_e_map)
-                if gc_guided is not None:
-                    masks.append(("grabcut_guided", gc_guided))
+                if not fast_mode:
+                    gc_wide = cls._run_grabcut_mask(work_bgr, valid_mask, excluded_mask, border_margin_ratio=0.05)
+                    if gc_wide is not None:
+                        masks.append(("grabcut", gc_wide))
 
-            if not fast_mode or tap_rect_xy is None:
-                gc_sal = cls._run_saliency_roi_grabcut_mask(image_bgr, valid_mask, excluded_mask, marker_info)
-                if gc_sal is not None:
-                    masks.append(("saliency_roi", gc_sal))
+                    gc_tight = cls._run_grabcut_mask(work_bgr, valid_mask, excluded_mask, border_margin_ratio=0.10)
+                    if gc_tight is not None:
+                        masks.append(("grabcut_tight", gc_tight))
 
-            if not fast_mode:
-                gc_wide = cls._run_grabcut_mask(work_bgr, valid_mask, excluded_mask, border_margin_ratio=0.05)
-                if gc_wide is not None:
-                    masks.append(("grabcut", gc_wide))
-
-                gc_tight = cls._run_grabcut_mask(work_bgr, valid_mask, excluded_mask, border_margin_ratio=0.10)
-                if gc_tight is not None:
-                    masks.append(("grabcut_tight", gc_tight))
+        # Lokal Depth Anything V2 Small (ONNX) — yalnızca yan profil nihai çekiminde (~0.6 sn)
+        # ArUco düzleminden uzaktaki duvar/monitör ve yakındaki ön masa piksellerini ayırır
+        depth_bg_points: List[Tuple[float, float]] = []
+        depth_far_bg_rect: Optional[np.ndarray] = None
+        if (
+            is_side_view
+            and (not fast_mode)
+            and is_real_world
+            and natural_bgr is not None
+            and raw_marker_bbox is not None
+        ):
+            H_shifted_d = marker_info.get("H_shifted")
+            depth_est = DepthAnythingEstimator.get_instance()
+            if depth_est.is_available() and H_shifted_d is not None:
+                d_info = depth_est.analyze_marker_depth_plane(
+                    natural_bgr=natural_bgr,
+                    raw_marker_bbox=raw_marker_bbox,
+                    tap_nat_xy=tap_nat_xy,
+                )
+                if d_info is not None:
+                    depth_bg_points = d_info.get("bg_points", [])
+                    far_nat = d_info.get("far_bg_mask")
+                    if far_nat is not None:
+                        depth_far_bg_rect = cv2.warpPerspective(
+                            far_nat,
+                            H_shifted_d,
+                            (img_w, img_h),
+                            flags=cv2.INTER_NEAREST,
+                            borderMode=cv2.BORDER_CONSTANT,
+                            borderValue=0,
+                        )
+                        depth_far_bg_rect[valid_mask == 0] = 0
 
         # Lokal MobileSAM ONNX yapay zeka segmentasyonu:
-        # DOĞAL (yamultulmamış) kamera görüntüsü üzerinde ayrı tekil yön sorgularıyla çalışır,
-        # ardından temiz maskeleri H_shifted ile ölçüm düzlemine aktarır.
-        if (is_real_world or marker_on_product or tap_rect_xy is not None):
+        # DOĞAL (yamultulmamış) kamera görüntüsü üzerinde eksene duyarlı sorgular + derinlik
+        # negatif noktalarıyla çalışır, ardından temiz maskeleri H_shifted ile ölçüm düzlemine aktarır.
+        if (not fast_sam_handled) and (is_real_world or marker_on_product or tap_rect_xy is not None):
             sam = MobileSamSegmenter.get_instance()
             H_shifted = marker_info.get("H_shifted")
             H_inv = marker_info.get("H_inv")
@@ -1497,6 +1717,9 @@ class DualAngleDimensionEngine:
                     is_side_view=is_side_view,
                     tap_nat_xy=tap_nat_xy,
                     fallback_pos_xy=fallback_nat_pos,
+                    raw_marker_corners=raw_marker_corners,
+                    extra_neg_points=depth_bg_points if depth_bg_points else None,
+                    fast_mode=fast_mode,
                 )
                 sam_rect_by_name: Dict[str, np.ndarray] = {}
                 for sam_name, sam_nat_mask in sam_nat_masks:
@@ -1540,15 +1763,30 @@ class DualAngleDimensionEngine:
         # Kenar gradyan haritası (gerçek fotoğraflarda keskin kutu kenarlarını gölgelerden ayırmak için)
         grad_norm: Optional[np.ndarray] = None
         if is_real_world:
-            lab_for_grad = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
-            gmag = np.zeros((img_h, img_w), dtype=np.float32)
-            for ch_idx, wt in ((0, 0.6), (1, 1.0), (2, 1.0)):
-                ch_blur = cv2.GaussianBlur(lab_for_grad[:, :, ch_idx], (5, 5), 0)
-                gx = cv2.Sobel(ch_blur, cv2.CV_32F, 1, 0, ksize=3)
-                gy = cv2.Sobel(ch_blur, cv2.CV_32F, 0, 1, ksize=3)
-                gmag += wt * cv2.magnitude(gx, gy)
-            p95 = float(np.percentile(gmag[valid_mask > 0], 95)) if np.any(valid_mask > 0) else 1.0
-            grad_norm = np.clip(gmag / max(10.0, p95), 0.0, 1.0)
+            if fast_mode and img_w > 320 and img_h > 320:
+                gw, gh = img_w // 2, img_h // 2
+                small_g = cv2.resize(image_bgr, (gw, gh), interpolation=cv2.INTER_AREA)
+                small_v = cv2.resize(valid_mask, (gw, gh), interpolation=cv2.INTER_NEAREST)
+                lab_for_grad = cv2.cvtColor(small_g, cv2.COLOR_BGR2LAB)
+                gmag = np.zeros((gh, gw), dtype=np.float32)
+                for ch_idx, wt in ((0, 0.6), (1, 1.0), (2, 1.0)):
+                    ch_blur = cv2.GaussianBlur(lab_for_grad[:, :, ch_idx], (3, 3), 0)
+                    gx = cv2.Sobel(ch_blur, cv2.CV_32F, 1, 0, ksize=3)
+                    gy = cv2.Sobel(ch_blur, cv2.CV_32F, 0, 1, ksize=3)
+                    gmag += wt * cv2.magnitude(gx, gy)
+                p95 = float(np.percentile(gmag[small_v > 0], 95)) if np.any(small_v > 0) else 1.0
+                grad_small = np.clip(gmag / max(10.0, p95), 0.0, 1.0)
+                grad_norm = cv2.resize(grad_small, (img_w, img_h), interpolation=cv2.INTER_LINEAR)
+            else:
+                lab_for_grad = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
+                gmag = np.zeros((img_h, img_w), dtype=np.float32)
+                for ch_idx, wt in ((0, 0.6), (1, 1.0), (2, 1.0)):
+                    ch_blur = cv2.GaussianBlur(lab_for_grad[:, :, ch_idx], (5, 5), 0)
+                    gx = cv2.Sobel(ch_blur, cv2.CV_32F, 1, 0, ksize=3)
+                    gy = cv2.Sobel(ch_blur, cv2.CV_32F, 0, 1, ksize=3)
+                    gmag += wt * cv2.magnitude(gx, gy)
+                p95 = float(np.percentile(gmag[valid_mask > 0], 95)) if np.any(valid_mask > 0) else 1.0
+                grad_norm = np.clip(gmag / max(10.0, p95), 0.0, 1.0)
 
         border_tol = max(6, int(round(min(valid_w, valid_h) * 0.015)))
         center_x = valid_bbox[0] + valid_w / 2.0
@@ -1595,7 +1833,27 @@ class DualAngleDimensionEngine:
                 long_side = float(max(rw, rh))
                 short_side = float(min(rw, rh))
                 xb, yb, wb, hb = cv2.boundingRect(cnt)
-                border_touches = cls._count_border_touches(cnt, valid_bbox, border_tol)
+                cand_box_pts = cv2.boxPoints(rect).astype(np.float32)
+
+                # Yan çekimde gölge/köşe çıkıntılarını ArUco açısına DEĞİL, kutunun kendi
+                # minAreaRect eksenine göre kırp (ArUco 25-45° yamuk yapıştırılsa bile tam oturur!).
+                if is_real_world and is_side_view:
+                    trimmed_pts, trimmed_bbox, t_short, t_long = cls._compute_trimmed_side_box(cnt, rect)
+                    cand_box_pts = trimmed_pts
+                    xb, yb, wb, hb = trimmed_bbox
+                    short_side = t_short
+                    long_side = t_long
+                    rect_area = float(max(1.0, t_short * t_long))
+                    fill_ratio = min(1.0, area / rect_area)
+                    vx0, vy0, vw_v, vh_v = valid_bbox
+                    border_touches = (
+                        int(xb <= vx0 + border_tol)
+                        + int(yb <= vy0 + border_tol)
+                        + int((xb + wb - 1) >= (vx0 + vw_v - 1) - border_tol)
+                        + int((yb + hb - 1) >= (vy0 + vh_v - 1) - border_tol)
+                    )
+                else:
+                    border_touches = cls._count_border_touches(cnt, valid_bbox, border_tol)
                 is_card_only = False
 
                 if not is_real_world:
@@ -1743,6 +2001,47 @@ class DualAngleDimensionEngine:
                         else:
                             tap_factor = 0.20
 
+                    # Fikir 1 + Seçenek 2 — Üst çekim (W, L) kılavuzu: yan profilde yatay uzunluğu üst çekimle
+                    # uyuşan adayları güçlü biçimde ödüllendir, çok alakasız (örn. 5 cm veya 71 cm) blokları ele!
+                    prior_factor = 1.0
+                    if is_side_view and expected_horiz_cm is not None and eff_ppm > 0.05:
+                        exp_a, exp_b = expected_horiz_cm
+                        if exp_a >= 1.5 and exp_b >= 1.5:
+                            sv_px_p, sh_px_p = cls._split_rect_vertical_horizontal(
+                                {
+                                    "box_points": cand_box_pts,
+                                    "bbox": (xb, yb, wb, hb),
+                                    "short_px": short_side,
+                                    "long_px": long_side,
+                                    "H_inv": marker_info.get("H_inv"),
+                                }
+                            )
+                            sh_cm_p = (sh_px_p / eff_ppm) / 10.0
+                            sv_cm_p = (sv_px_p / eff_ppm) / 10.0
+                            diff_h = min(abs(sh_cm_p - exp_a) / exp_a, abs(sh_cm_p - exp_b) / exp_b)
+                            diff_v = min(abs(sv_cm_p - exp_a) / exp_a, abs(sv_cm_p - exp_b) / exp_b)
+                            best_pdiff = min(diff_h, diff_v) if fast_mode else min(diff_h, diff_v + 0.08)
+                            if best_pdiff <= 0.16:
+                                prior_factor = 2.15
+                            elif best_pdiff <= 0.28:
+                                prior_factor = 1.35
+                            elif best_pdiff <= 0.42:
+                                prior_factor = 0.65
+                            else:
+                                prior_factor = 0.18
+
+                    # Fikir 4 — Derinlik düzlemi cezası: ArUco'dan çok uzaktaki (duvar/monitör) piksellere
+                    # taşan yan adayları derinlik haritasıyla cezalandır
+                    depth_factor = 1.0
+                    if depth_far_bg_rect is not None and wb > 2 and hb > 2:
+                        roi_far = depth_far_bg_rect[yb : yb + hb, xb : xb + wb]
+                        if roi_far.size > 0:
+                            far_ratio = float(np.count_nonzero(roi_far)) / float(roi_far.size)
+                            if far_ratio > 0.45:
+                                depth_factor = 0.28
+                            elif far_ratio > 0.28:
+                                depth_factor = 0.65
+
                     score = (
                         size_factor
                         * phys_factor
@@ -1752,6 +2051,8 @@ class DualAngleDimensionEngine:
                         * marker_anchor_factor
                         * ground_factor
                         * tap_factor
+                        * prior_factor
+                        * depth_factor
                         * (0.45 + 0.55 * edge_str)
                         * (0.72 + 0.28 * centrality)
                         * border_factor
@@ -1762,7 +2063,7 @@ class DualAngleDimensionEngine:
                     {
                         "contour": cnt,
                         "rect": rect,
-                        "box_points": cv2.boxPoints(rect).astype(np.float32),
+                        "box_points": cand_box_pts,
                         "area": area,
                         "rect_area": rect_area,
                         "fill_ratio": fill_ratio,
@@ -1778,6 +2079,7 @@ class DualAngleDimensionEngine:
                         "is_card_only": is_card_only,
                         "score": float(score),
                         "valid_area": valid_area,
+                        "H_inv": marker_info.get("H_inv"),
                     }
                 )
 
@@ -1845,19 +2147,36 @@ class DualAngleDimensionEngine:
         return best_candidate, warnings
 
     @staticmethod
-    def _split_rect_vertical_horizontal(target: Dict[str, Any]) -> Tuple[float, float]:
+    def _split_rect_vertical_horizontal(
+        target: Dict[str, Any],
+        H_inv: Optional[np.ndarray] = None,
+    ) -> Tuple[float, float]:
         """
         Yan profil çekiminde döndürülmüş dikdörtgenin 2 komşu kenar vektöründen
         dikey eksene en yakın olanı (yükseklik) ve yatay eksene en yakın olanı ayırır.
-        Küp (30x30) veya hafif eğik kutularda dahi yükseklik/genişlik karışmasını önler.
+        H_inv mevcutsa dikeylik kararını DOĞAL kamera görüntüsü ekseninde verir; böylece
+        ArUco etiketi kutuya 30-90° yamuk yapıştırılsa bile Yükseklik (H) ile Yatay karışmaz!
         """
         box = target.get("box_points")
         if box is not None and len(box) == 4:
-            v1 = box[1] - box[0]
-            v2 = box[2] - box[1]
+            box_f = np.asarray(box, dtype=np.float32).reshape(4, 2)
+            v1 = box_f[1] - box_f[0]
+            v2 = box_f[2] - box_f[1]
             l1 = float(np.linalg.norm(v1))
             l2 = float(np.linalg.norm(v2))
             if l1 > 1.0 and l2 > 1.0:
+                h_inv = H_inv if H_inv is not None else target.get("H_inv")
+                if h_inv is not None:
+                    nat_box = cv2.perspectiveTransform(box_f.reshape(-1, 1, 2), h_inv).reshape(4, 2)
+                    nv1 = nat_box[1] - nat_box[0]
+                    nv2 = nat_box[2] - nat_box[1]
+                    nl1 = float(np.linalg.norm(nv1))
+                    nl2 = float(np.linalg.norm(nv2))
+                    if nl1 > 1.0 and nl2 > 1.0:
+                        vert1 = abs(float(nv1[1])) / nl1
+                        vert2 = abs(float(nv2[1])) / nl2
+                        return (l1, l2) if vert1 >= vert2 else (l2, l1)
+
                 vert1 = abs(float(v1[1])) / l1
                 vert2 = abs(float(v2[1])) / l2
                 if vert1 >= vert2:
@@ -1994,6 +2313,7 @@ class DualAngleDimensionEngine:
         preview_aspect: Optional[float] = None,
         fast_mode: bool = False,
         marker_on_product: bool = False,
+        expected_horiz_cm: Optional[Tuple[float, float]] = None,
     ) -> Dict[str, Any]:
         warnings: List[str] = []
         max_edge = 840 if fast_mode else self.max_edge_px
@@ -2046,6 +2366,8 @@ class DualAngleDimensionEngine:
             natural_bgr=scaled_bgr,
             raw_marker_bbox=marker_info["bbox"],
             tap_nat_xy=tap_nat_xy,
+            raw_marker_corners=marker_info["corners"],
+            expected_horiz_cm=expected_horiz_cm,
         )
         warnings.extend(f"{view_label}: {w}" for w in contour_warnings)
 
@@ -2067,13 +2389,14 @@ class DualAngleDimensionEngine:
         is_side_view: bool = False,
         tap_norm: Optional[Tuple[float, float]] = None,
         marker_on_product: bool = True,
+        expected_horiz_cm: Optional[Tuple[float, float]] = None,
     ) -> Dict[str, Any]:
         """
         Canlı kamera önizlemesi için tek karede hızlı (~70-130 ms) ArUco (mavi) + ürün (yeşil)
         tespiti yapar ve koordinatları doğrudan kamera önizleme görüntüsü üzerine [0..1]
         normalize edilmiş olarak geri yansıtır (H_inv ile). Asla 422 hatası fırlatmaz.
         """
-        scaled_bgr, _ = self._resize_for_processing(image_bgr, 840)
+        scaled_bgr, _ = self._resize_for_processing(image_bgr, 720)
         sh, sw = scaled_bgr.shape[:2]
         marker_info = self._detect_aruco_marker(scaled_bgr)
 
@@ -2102,7 +2425,39 @@ class DualAngleDimensionEngine:
                 round(max(0.0, min(1.0, float(py) / float(max(1, sh)))), 4),
             ])
 
+        # Seçenek 1 — Aşırı eğik veya çok uzak tek-kare homografi sıçramalarını canlıda ele
+        if float(marker_info.get("perspective_ratio", 1.0)) > 1.78:
+            return {
+                "marker_detected": True,
+                "marker_id": int(marker_info["marker_id"]),
+                "marker_quad_norm": marker_quad_norm,
+                "product_detected": False,
+                "product_quad_norm": None,
+                "product_polygon_norm": None,
+                "estimated_primary_cm": None,
+                "estimated_secondary_cm": None,
+                "ppm": None,
+                "confidence": 0.3,
+                "method": None,
+                "status_hint": "Kart çok eğik — kamerayı kutuya daha dik tutun.",
+            }
+
         rect_bgr, valid_mask, rect_marker, ppm = self._rectify_image_by_marker(scaled_bgr, marker_info)
+        if ppm < 0.35:
+            return {
+                "marker_detected": True,
+                "marker_id": int(marker_info["marker_id"]),
+                "marker_quad_norm": marker_quad_norm,
+                "product_detected": False,
+                "product_quad_norm": None,
+                "product_polygon_norm": None,
+                "estimated_primary_cm": None,
+                "estimated_secondary_cm": None,
+                "ppm": round(ppm, 3),
+                "confidence": 0.3,
+                "method": None,
+                "status_hint": "Kart çok uzak/küçük — biraz yaklaşın veya büyük ArUco (ID #0) kullanın.",
+            }
         H_shifted = rect_marker.get("H_shifted")
         H_inv = rect_marker.get("H_inv")
 
@@ -2129,6 +2484,8 @@ class DualAngleDimensionEngine:
                 natural_bgr=scaled_bgr,
                 raw_marker_bbox=marker_info["bbox"],
                 tap_nat_xy=tap_nat_xy,
+                raw_marker_corners=marker_info["corners"],
+                expected_horiz_cm=expected_horiz_cm,
             )
         except ValueError:
             return {
@@ -2146,12 +2503,15 @@ class DualAngleDimensionEngine:
                 "status_hint": "ArUco bulundu ✓ — Ürünü kadraja alın veya üzerine dokunun.",
             }
 
-        # Rektifiye görüntüdeki yeşil ürün kutusunu ve sadeleştirilmiş poligonu önizleme karesine geri yansıt
-        box_rect = self._order_corners_upright(np.asarray(target_obj["box_points"], dtype=np.float32).reshape(4, 2))
+        # Rektifiye görüntüdeki yeşil ürün kutusunu önizleme karesine geri yansıt ve
+        # köşeleri DOĞAL kamera koordinatında [Sol-Üst, Sağ-Üst, Sağ-Alt, Sol-Alt] sırala
+        # (ArUco yamuk veya ters yapıştırılsa bile ekrandaki üst/alt çizgiler kutunun gerçek üst/altına oturur).
+        box_rect = np.asarray(target_obj["box_points"], dtype=np.float32).reshape(4, 2)
         if H_inv is not None:
             box_orig = cv2.perspectiveTransform(box_rect.reshape(-1, 1, 2), H_inv).reshape(-1, 2)
         else:
             box_orig = box_rect
+        box_orig = self._order_corners_upright(box_orig)
 
         product_quad_norm: List[float] = []
         for px, py in box_orig:
@@ -2161,34 +2521,55 @@ class DualAngleDimensionEngine:
             ])
 
         product_polygon_norm: Optional[List[float]] = None
-        cnt = target_obj.get("contour")
-        if cnt is not None and len(cnt) >= 4:
-            peri = cv2.arcLength(cnt, True)
-            approx = cv2.approxPolyDP(cnt, max(2.0, 0.015 * peri), True).reshape(-1, 2).astype(np.float32)
-            if 3 <= len(approx) <= 28:
-                poly_orig = (
-                    cv2.perspectiveTransform(approx.reshape(-1, 1, 2), H_inv).reshape(-1, 2)
-                    if H_inv is not None
-                    else approx
-                )
-                product_polygon_norm = []
-                for px, py in poly_orig:
-                    product_polygon_norm.extend([
-                        round(max(0.0, min(1.0, float(px) / float(max(1, sw)))), 4),
-                        round(max(0.0, min(1.0, float(py) / float(max(1, sh)))), 4),
-                    ])
+        if is_side_view:
+            # Seçenek 2: Yan çekimde titreyen çokgen yerine ArUco-kilitli net dikdörtgeni çiz
+            product_polygon_norm = list(product_quad_norm)
+        else:
+            cnt = target_obj.get("contour")
+            if cnt is not None and len(cnt) >= 4:
+                peri = cv2.arcLength(cnt, True)
+                approx = cv2.approxPolyDP(cnt, max(2.0, 0.015 * peri), True).reshape(-1, 2).astype(np.float32)
+                if 3 <= len(approx) <= 28:
+                    poly_orig = (
+                        cv2.perspectiveTransform(approx.reshape(-1, 1, 2), H_inv).reshape(-1, 2)
+                        if H_inv is not None
+                        else approx
+                    )
+                    product_polygon_norm = []
+                    for px, py in poly_orig:
+                        product_polygon_norm.extend([
+                            round(max(0.0, min(1.0, float(px) / float(max(1, sw)))), 4),
+                            round(max(0.0, min(1.0, float(py) / float(max(1, sh)))), 4),
+                        ])
 
+        small_marker = float(marker_info["mean_side_px"]) < 26.0
         if is_side_view:
             vert_px, horiz_px = self._split_rect_vertical_horizontal(target_obj)
             primary_cm = round((vert_px / ppm) / 10.0, 1)
             secondary_cm = round((horiz_px / ppm) / 10.0, 1)
-            hint = f"Hazır ✓ Yükseklik ≈ {primary_cm:.1f} cm (Yatay {secondary_cm:.1f} cm)"
+            # Telefon canlı önizlemede 90° yatay tutulduysa ve üst çekim (W, L) kılavuzu varsa ekseni otomatik düzelt
+            if expected_horiz_cm is not None:
+                exp_a, exp_b = expected_horiz_cm
+                if exp_a >= 1.5 and exp_b >= 1.5:
+                    d_sec = min(abs(secondary_cm - exp_a) / exp_a, abs(secondary_cm - exp_b) / exp_b)
+                    d_pri = min(abs(primary_cm - exp_a) / exp_a, abs(primary_cm - exp_b) / exp_b)
+                    if d_pri < 0.18 and d_sec > 0.30:
+                        primary_cm, secondary_cm = secondary_cm, primary_cm
+            if small_marker:
+                hint = f"Kart küçük ({marker_info['mean_side_px']:.0f} px) — yaklaşın veya büyük ArUco (ID #0) kullanın"
+            else:
+                hint = f"Hazır ✓ Yükseklik ≈ {primary_cm:.1f} cm (Yatay {secondary_cm:.1f} cm)"
         else:
             primary_cm = round((target_obj["short_px"] / ppm) / 10.0, 1)
             secondary_cm = round((target_obj["long_px"] / ppm) / 10.0, 1)
-            hint = f"Hazır ✓ {primary_cm:.1f} × {secondary_cm:.1f} cm"
+            if small_marker:
+                hint = f"Kart küçük ({marker_info['mean_side_px']:.0f} px) — yaklaşın veya büyük ArUco (ID #0) kullanın"
+            else:
+                hint = f"Hazır ✓ {primary_cm:.1f} × {secondary_cm:.1f} cm"
 
         conf = min(0.98, max(0.35, float(target_obj.get("fill_ratio", 0.6)) * 0.95))
+        if small_marker:
+            conf = min(conf, 0.45)
         top_cands_dbg = ", ".join(
             f"{c['method']}:{c['score']:.2f}" for c in target_obj.get("top_candidates", [])[:4]
         )
@@ -2286,6 +2667,7 @@ class DualAngleDimensionEngine:
         tap_norm: Optional[Tuple[float, float]] = None,
         preview_aspect: Optional[float] = None,
         marker_on_product: bool = False,
+        expected_horiz_cm: Optional[Tuple[float, float]] = None,
     ) -> Dict[str, Any]:
         """
         Aşama 2 (Profil / Yan Görsel):
@@ -2299,6 +2681,7 @@ class DualAngleDimensionEngine:
             tap_norm=tap_norm,
             preview_aspect=preview_aspect,
             marker_on_product=marker_on_product,
+            expected_horiz_cm=expected_horiz_cm,
         )
         ppm = view["ppm"]
         target = view["target_obj"]
@@ -2359,11 +2742,18 @@ class DualAngleDimensionEngine:
             preview_aspect=top_preview_aspect,
             marker_on_product=top_marker_on_product,
         )
+        # Üst çekimden çıkan (W, L) değerlerini yan çekim segmentasyonuna kılavuz (prior) olarak aktar
+        top_prior = (
+            (float(top_res["width_cm"]), float(top_res["length_cm"]))
+            if top_res.get("width_cm", 0) >= 1.5 and top_res.get("length_cm", 0) >= 1.5
+            else None
+        )
         side_res = self.analyze_side_view(
             side_image_bgr,
             tap_norm=side_tap_norm,
             preview_aspect=side_preview_aspect,
             marker_on_product=side_marker_on_product,
+            expected_horiz_cm=top_prior,
         )
 
         top_view = top_res["_view"]

@@ -283,10 +283,14 @@ class MobileSamSegmenter:
         is_side_view: bool = False,
         tap_nat_xy: Optional[Tuple[float, float]] = None,
         fallback_pos_xy: Optional[Tuple[float, float]] = None,
+        raw_marker_corners: Optional[np.ndarray] = None,
+        extra_neg_points: Optional[List[Tuple[float, float]]] = None,
+        fast_mode: bool = False,
     ) -> List[Tuple[str, np.ndarray]]:
         """
-        DOĞAL (yamultulmamış) kamera görüntüsünde tek encoder geçişi + kart-dışı akıllı
-        yoklama sorgularıyla MobileSAM ürün maskesi adayları üretir.
+        DOĞAL (yamultulmamış) kamera görüntüsünde tek encoder geçişi + kart-dışı eksene
+        duyarlı akıllı yoklama sorguları (+ isteğe bağlı derinlik negatif noktaları) ile
+        MobileSAM ürün maskesi adayları üretir.
         """
         if not self._ensure_loaded():
             return []
@@ -304,6 +308,26 @@ class MobileSamSegmenter:
 
         cx0, cy0, cx1, cy1 = self._estimate_natural_card_bbox(natural_bgr, raw_marker_bbox)
         card_box_area = float(max(1, (cx1 - cx0) * (cy1 - cy0)))
+        card_half_x = max(mw * 0.72, (cx1 - cx0) * 0.5)
+        card_half_y = max(mh * 0.72, (cy1 - cy0) * 0.5)
+
+        # Yoklama eksen vektörleri:
+        # - Yan çekimde (is_side_view) telefon dikey kilitli ve kutu masada yatay durduğu için
+        #   DAİMA kameranın gerçek yatay/dikey eksenini (1,0)/(0,1) kullan!
+        #   Böylece ArUco etiketi kutuya yanlışlıkla 25-45° yamuk yapıştırılsa bile yoklama
+        #   noktaları duvara/masaya kaçmaz, kutunun gerçek yatay yüzeyi üstünde kalır.
+        # - Üst çekimde ise marker köşe ekseni (veya kamera ekseni) kullanılabilir.
+        ux, uy = 1.0, 0.0
+        vx, vy = 0.0, 1.0
+        if (not is_side_view) and raw_marker_corners is not None and len(raw_marker_corners) == 4:
+            pts = np.asarray(raw_marker_corners, dtype=np.float32).reshape(4, 2)
+            du = pts[1] - pts[0]
+            dv = pts[3] - pts[0]
+            nu = float(np.linalg.norm(du))
+            nv = float(np.linalg.norm(dv))
+            if nu > 4.0 and nv > 4.0:
+                ux, uy = float(du[0] / nu), float(du[1] / nu)
+                vx, vy = float(dv[0] / nv), float(dv[1] / nv)
 
         # Kart bölgesi maskesi (sadece beyaz ArUco kartını döndüren sahte maskeleri elemek için)
         card_mask_nat = np.zeros((h, w), dtype=np.uint8)
@@ -317,10 +341,10 @@ class MobileSamSegmenter:
         def _in_bounds(px: float, py: float, margin: float = 8.0) -> bool:
             return margin <= px <= (w - margin) and margin <= py <= (h - margin)
 
-        # Dış kenar negatif (arka plan) noktaları
+        # Dış kenar negatif (arka plan) noktaları + derinlik modelinden gelen arka plan noktaları
         pad_x = max(10.0, w * 0.04)
         pad_y = max(10.0, h * 0.04)
-        raw_bg_pts = [
+        raw_bg_pts: List[Tuple[float, float]] = [
             (pad_x, pad_y),
             (w - pad_x, pad_y),
             (pad_x, h - pad_y),
@@ -329,8 +353,9 @@ class MobileSamSegmenter:
             (w * 0.5, h - pad_y),
         ]
         if is_side_view:
-            # Yan görünümde üst (tavan/duvar) ve alt (ön masa kenarı) çizgileri de arka plan
             raw_bg_pts.extend([(mcx, pad_y), (mcx, h - pad_y)])
+        if extra_neg_points:
+            raw_bg_pts.extend(extra_neg_points)
 
         bg_pts: List[Tuple[float, float]] = []
         for bx, by in raw_bg_pts:
@@ -371,52 +396,64 @@ class MobileSamSegmenter:
 
         if marker_on_product:
             nat_lab = cv2.cvtColor(natural_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-            # Beyaz kartın hemen DIŞINDAKİ ürün yüzey noktalarını seç (asla kart içine düşmesin!)
+            # Beyaz kartın hemen DIŞINDAKİ ürün yüzey noktalarını marker eksenleri boyunca seç
             step_near = max(10.0, side * 0.34)
             step_mid = max(20.0, side * 0.90)
+            card_r = max(card_half_x, card_half_y)
 
-            def _step_outside_white(start_x: float, start_y: float, dx: float, dy: float) -> Optional[Tuple[float, float]]:
-                px, py = start_x, start_y
+            def _step_outside_white(dx_u: float, dy_u: float) -> Optional[Tuple[float, float]]:
+                px = mcx + dx_u * (card_r + step_near)
+                py = mcy + dy_u * (card_r + step_near)
                 for _ in range(3):
                     if not _in_bounds(px, py):
                         return None
-                    # Hâlâ parlak renksiz kağıt sınırındaysa bir adım daha dışarı çık
                     c_lab = self._sample_patch_lab(nat_lab, px, py, radius=2)
                     chroma = float(np.hypot(c_lab[1] - 128.0, c_lab[2] - 128.0))
                     if c_lab[0] > 215.0 and chroma < 7.5:
-                        nx, ny = px + dx, py + dy
+                        nx = px + dx_u * (side * 0.30)
+                        ny = py + dy_u * (side * 0.30)
                         if _in_bounds(nx, ny):
                             px, py = nx, ny
                             continue
                     return (px, py)
                 return (px, py) if _in_bounds(px, py) else None
 
-            pt_l = _step_outside_white(cx0 - step_near, mcy, -side * 0.30, 0.0)
-            pt_r = _step_outside_white(cx1 + step_near, mcy, side * 0.30, 0.0)
-            pt_u = _step_outside_white(mcx, cy0 - step_near, 0.0, -side * 0.30)
-            pt_d = _step_outside_white(mcx, cy1 + step_near, 0.0, side * 0.30)
+            pt_l = _step_outside_white(-ux, -uy)
+            pt_r = _step_outside_white(ux, uy)
+            pt_u = _step_outside_white(-vx, -vy)
+            pt_d = _step_outside_white(vx, vy)
 
             lab_l = self._sample_patch_lab(nat_lab, *pt_l) if pt_l is not None else None
             lab_r = self._sample_patch_lab(nat_lab, *pt_r) if pt_r is not None else None
             lab_u = self._sample_patch_lab(nat_lab, *pt_u) if pt_u is not None else None
             lab_d = self._sample_patch_lab(nat_lab, *pt_d) if pt_d is not None else None
 
-            # 1) AKILLI ÇİFT-TARAF SORGULARI:
-            # ArUco kutunun ortasındayken sol ve sağ yüzey aynı renkteyse ikisini BİRLİKTE sor;
-            # böylece marker kutuyu ortadan ikiye bölmez ve tüm kutu tek parça çıkar!
-            lr_match = (lab_l is not None and lab_r is not None and self._lab_dist(lab_l, lab_r) < 32.0)
-            ud_match = (lab_u is not None and lab_d is not None and self._lab_dist(lab_u, lab_d) < 32.0)
+            lr_match = (lab_l is not None and lab_r is not None and self._lab_dist(lab_l, lab_r) < 34.0)
+            ud_match = (lab_u is not None and lab_d is not None and self._lab_dist(lab_u, lab_d) < 34.0)
 
-            if lr_match and pt_l is not None and pt_r is not None:
-                pair_pts = [pt_l, pt_r]
-                # Uzun kutularda biraz daha dış noktalar da aynı renkteyse 4-noktalı yatay destek ekle
-                pt_l2 = (cx0 - step_mid, mcy)
-                pt_r2 = (cx1 + step_mid, mcy)
-                wide_pts = list(pair_pts)
-                if _in_bounds(*pt_l2) and self._lab_dist(self._sample_patch_lab(nat_lab, *pt_l2), lab_l) < 22.0:
-                    wide_pts.append(pt_l2)
-                if _in_bounds(*pt_r2) and self._lab_dist(self._sample_patch_lab(nat_lab, *pt_r2), lab_r) < 22.0:
-                    wide_pts.append(pt_r2)
+            # 0) CANLI ÖNİZLEME HIZLI YOLU (fast_mode):
+            # Kullanıcı ekranda hedef seçtiyse önce onu dene; aksi halde en yüksek başarımlı
+            # 1-2 eksen çiftini çalıştır ve geçerli maske çıkarsa gereksiz 4-5 ekstra decoder'ı atla!
+            if fast_mode and tap_nat_xy is not None and _in_bounds(*tap_nat_xy):
+                _keep_if_sensible(
+                    "mobilesam_tap",
+                    self.decode_points(encoded, [tap_nat_xy], bg_pts),
+                    min_iou=0.45,
+                    reject_card_only=True,
+                )
+
+            # 1) EKSENE DUYARLI ÇİFT-TARAF SORGULARI (renk şartına takılmadan HER ZAMAN dene!):
+            # Kutu üstünde etiket/bant varsa bile [pt_l, pt_r] tüm kutuyu birleştirir;
+            # telefon 90° yatay tutulursa [pt_u, pt_d] devreye girer!
+            if pt_l is not None and pt_r is not None:
+                wide_pts = [pt_l, pt_r]
+                if lr_match and lab_l is not None and lab_r is not None:
+                    pt_l2 = (mcx - ux * (card_r + step_mid), mcy - uy * (card_r + step_mid))
+                    pt_r2 = (mcx + ux * (card_r + step_mid), mcy + uy * (card_r + step_mid))
+                    if _in_bounds(*pt_l2) and self._lab_dist(self._sample_patch_lab(nat_lab, *pt_l2), lab_l) < 22.0:
+                        wide_pts.append(pt_l2)
+                    if _in_bounds(*pt_r2) and self._lab_dist(self._sample_patch_lab(nat_lab, *pt_r2), lab_r) < 22.0:
+                        wide_pts.append(pt_r2)
 
                 _keep_if_sensible(
                     "mobilesam_lr_pair",
@@ -425,44 +462,59 @@ class MobileSamSegmenter:
                     reject_card_only=True,
                 )
 
-            if (not is_side_view) and lr_match and ud_match and pt_l and pt_r and pt_u and pt_d:
-                if self._lab_dist(lab_l, lab_u) < 34.0:
+            if pt_u is not None and pt_d is not None:
+                if (not is_side_view) and lr_match and ud_match and pt_l and pt_r and lab_l is not None and lab_u is not None and self._lab_dist(lab_l, lab_u) < 36.0:
                     _keep_if_sensible(
                         "mobilesam_ring",
                         self.decode_points(encoded, [pt_l, pt_r, pt_u, pt_d], bg_pts),
                         min_iou=0.50,
                         reject_card_only=True,
                     )
-            elif (not is_side_view) and ud_match and pt_u and pt_d:
-                _keep_if_sensible(
-                    "mobilesam_ud_pair",
-                    self.decode_points(encoded, [pt_u, pt_d], bg_pts),
-                    min_iou=0.50,
-                    reject_card_only=True,
-                )
-
-            # 2) TEKİL YÖN SORGULARI (marker kutunun köşesine/kenarına yakınsa tek taraftan yakalar)
-            single_probes: List[Tuple[str, Optional[Tuple[float, float]]]] = [
-                ("mobilesam_left", pt_l),
-                ("mobilesam_right", pt_r),
-            ]
-            if not is_side_view:
-                single_probes.extend([
-                    ("mobilesam_up", pt_u),
-                    ("mobilesam_down", pt_d),
-                ])
-
-            for pname, pt in single_probes:
-                if pt is not None and _in_bounds(pt[0], pt[1]):
+                # Canlı yan çekimde lr_pair zaten sağlıklı çıktıysa ve dikey renk uyumu yoksa ekstra ud_pair decoder'ını atla
+                run_ud_pair = (not fast_mode) or (not results) or (not is_side_view) or ud_match
+                if run_ud_pair:
+                    # Yan görünümde telefon yatay/90° tutulduğunda dikey eksen kutunun uzun kenarıdır!
+                    ud_pts = [pt_u, pt_d]
+                    if ud_match and lab_u is not None and lab_d is not None:
+                        pt_u2 = (mcx - vx * (card_r + step_mid), mcy - vy * (card_r + step_mid))
+                        pt_d2 = (mcx + vx * (card_r + step_mid), mcy + vy * (card_r + step_mid))
+                        if _in_bounds(*pt_u2) and self._lab_dist(self._sample_patch_lab(nat_lab, *pt_u2), lab_u) < 22.0:
+                            ud_pts.append(pt_u2)
+                        if _in_bounds(*pt_d2) and self._lab_dist(self._sample_patch_lab(nat_lab, *pt_d2), lab_d) < 22.0:
+                            ud_pts.append(pt_d2)
                     _keep_if_sensible(
-                        pname,
-                        self.decode_points(encoded, [pt], bg_pts),
-                        min_iou=0.52,
+                        "mobilesam_ud_pair",
+                        self.decode_points(encoded, ud_pts, bg_pts),
+                        min_iou=0.50,
                         reject_card_only=True,
                     )
 
-            # 3) KULLANICI DOKUN-SEÇ SORGUSU
-            if tap_nat_xy is not None and _in_bounds(*tap_nat_xy):
+            # 2) TEKİL YÖN SORGULARI:
+            # Yan görünümde ArUco kartı kutuyu ortadan ikiye bölebildiği için sol+sağ (~90 ms)
+            # her zaman çalıştırılır (mobilesam_lr_union için); üst çekimde fast_mode'da yalnızca
+            # çift-taraf sorgusu boş dönerse yedek olarak çalışır.
+            if (not fast_mode) or is_side_view or (not results):
+                single_probes: List[Tuple[str, Optional[Tuple[float, float]]]] = [
+                    ("mobilesam_left", pt_l),
+                    ("mobilesam_right", pt_r),
+                ]
+                if not is_side_view:
+                    single_probes.extend([
+                        ("mobilesam_up", pt_u),
+                        ("mobilesam_down", pt_d),
+                    ])
+
+                for pname, pt in single_probes:
+                    if pt is not None and _in_bounds(pt[0], pt[1]):
+                        _keep_if_sensible(
+                            pname,
+                            self.decode_points(encoded, [pt], bg_pts),
+                            min_iou=0.52,
+                            reject_card_only=True,
+                        )
+
+            # 3) KULLANICI DOKUN-SEÇ SORGUSU (nihai modda)
+            if (not fast_mode) and tap_nat_xy is not None and _in_bounds(*tap_nat_xy):
                 _keep_if_sensible(
                     "mobilesam_tap",
                     self.decode_points(encoded, [tap_nat_xy], bg_pts),

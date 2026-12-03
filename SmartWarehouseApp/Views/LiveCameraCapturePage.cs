@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -15,9 +16,9 @@ using SmartWarehouse.Client.Services;
 namespace SmartWarehouse.Client.Views;
 
 /// <summary>
-/// Statik kılavuz çizgileri olmadan, kamera açıkken backend canlı analiz akışıyla
-/// ArUco işaretini MAVİ, ürünü YEŞİL kaplayan, ekrana dokun-seç (Tap-to-Select),
-/// anlık cm gösterimi ve isteğe bağlı Oto Çekim destekli canlı kamera ekranı.
+/// iOS Pro Camera tarzında sade, hızlı ve modern canlı ölçüm kamerası.
+/// Üstte kompakt cam durum çubuğu, altta tek satır mod kapsülleri ve gerçek
+/// iOS deklanşör halkası ile kamera görüntüsünün %75+'sini açık bırakır.
 /// </summary>
 public class LiveCameraCapturePage : ContentPage
 {
@@ -29,15 +30,24 @@ public class LiveCameraCapturePage : ContentPage
     private readonly LiveDetectionOverlayDrawable _overlayDrawable;
     private readonly GraphicsView _overlayView;
 
-    private readonly Label _arucoBadge;
-    private readonly Label _productBadge;
-    private readonly Label _liveDimsBadge;
+    private readonly Border _arucoPill;
+    private readonly Label _arucoPillText;
+    private readonly Border _productPill;
+    private readonly Label _productPillText;
+    private readonly Border _dimsPill;
+    private readonly Label _dimsPillText;
+
     private readonly Label _statusHintLabel;
-    private readonly Button _captureBtn;
-    private readonly Button _flashBtn;
-    private readonly Button _markerModeBtn;
-    private readonly Button _autoCaptureBtn;
-    private readonly Button _clearTapBtn;
+    private readonly Border _flashPill;
+    private readonly Label _flashPillText;
+    private readonly Border _markerChip;
+    private readonly Label _markerChipText;
+    private readonly Border _autoChip;
+    private readonly Label _autoChipText;
+    private readonly Border _clearTapChip;
+    private readonly Border _shutterOuter;
+    private readonly Border _shutterInner;
+    private readonly Label _readyIndicatorText;
 
     private readonly TaskCompletionSource<CapturedImageResult?> _tcs = new();
     private CancellationTokenSource? _lifecycleCts;
@@ -50,6 +60,10 @@ public class LiveCameraCapturePage : ContentPage
     private double? _tapNormX;
     private double? _tapNormY;
     private double? _lastPreviewAspect;
+    private double? _lastEstimatedPrimaryCm;
+    private double? _lastEstimatedSecondaryCm;
+    private readonly double? _expectedHorizCm1;
+    private readonly double? _expectedHorizCm2;
 
     // Oto çekim kararlılık takibi (3 ardışık kararlı kare ~1.2 sn)
     private double _prevCenterX = -1;
@@ -58,14 +72,21 @@ public class LiveCameraCapturePage : ContentPage
     private int _stableFrames;
     private const int RequiredStableFrames = 3;
 
+    // Seçenek 1: Zamansal EMA yumuşatma + tek karelik zıplama reddi
+    private readonly LiveOverlaySmoother _smoother = new();
+
     public LiveCameraCapturePage(
         CameraCaptureStage stage,
         IWarehouseApiService apiService,
-        IFileLoggerService logger)
+        IFileLoggerService logger,
+        double? expectedHorizCm1 = null,
+        double? expectedHorizCm2 = null)
     {
         _stage = stage;
         _apiService = apiService;
         _logger = logger;
+        _expectedHorizCm1 = expectedHorizCm1;
+        _expectedHorizCm2 = expectedHorizCm2;
 
         bool isSide = stage == CameraCaptureStage.SideProfileView;
         Title = isSide ? "Yan Profil Çekimi" : "Üst Görsel Çekimi";
@@ -88,10 +109,8 @@ public class LiveCameraCapturePage : ContentPage
         };
         _overlayView.StartInteraction += OnOverlayTapped;
 
-        // --- ÜST ÇUBUK: İptal | Başlık + Canlı Rozetler | Flaş ---
-        var cancelBtn = UiComponents.StyledButton("İptal", Color.FromArgb("#CC1E293B"), height: 36, fontSize: 12);
-        cancelBtn.WidthRequest = 68;
-        cancelBtn.Clicked += async (_, _) => await CloseAsync(null);
+        // --- ÜST CAM ÇUBUK: [✕] | Başlık + Yuvarlatılmış Rozetler | [Fener] ---
+        var closeBtn = MakeCircleIconPill("✕", 38, Color.FromArgb("#A60F172A"), Color.FromArgb("#38FFFFFF"), async () => await CloseAsync(null));
 
         var headerTitle = new Label
         {
@@ -102,51 +121,30 @@ public class LiveCameraCapturePage : ContentPage
             HorizontalTextAlignment = TextAlignment.Center
         };
 
-        _arucoBadge = MakeStatusPill("ArUco …", Color.FromArgb("#475569"));
-        _productBadge = MakeStatusPill("Ürün …", Color.FromArgb("#475569"));
-        _liveDimsBadge = MakeStatusPill("— cm", Color.FromArgb("#1E3A5F"));
-        _liveDimsBadge.IsVisible = false;
+        (_arucoPill, _arucoPillText) = MakeStatusBadge("ArUco …", Color.FromArgb("#99334155"));
+        (_productPill, _productPillText) = MakeStatusBadge("Ürün …", Color.FromArgb("#99334155"));
+        (_dimsPill, _dimsPillText) = MakeStatusBadge("— cm", Color.FromArgb("#CC1D4ED8"));
+        _dimsPill.IsVisible = false;
 
         var badgeRow = new HorizontalStackLayout
         {
             Spacing = 6,
             HorizontalOptions = LayoutOptions.Center,
-            Children = { _arucoBadge, _productBadge, _liveDimsBadge }
+            Children = { _arucoPill, _productPill, _dimsPill }
         };
 
         var centerStack = new VerticalStackLayout
         {
-            Spacing = 4,
+            Spacing = 5,
             VerticalOptions = LayoutOptions.Center,
             Children = { headerTitle, badgeRow }
         };
 
-        _flashBtn = UiComponents.StyledButton("Fener", Color.FromArgb("#CC334155"), height: 36, fontSize: 12);
-        _flashBtn.WidthRequest = 74;
-        _flashBtn.Clicked += async (_, _) =>
-        {
-            // Android CameraX gerçek sürekli fener (ICameraControl.EnableTorch) + çekimde açık kalma
-            _torchRequested = !_torchRequested;
-            _cameraView.CameraFlashMode = CameraFlashMode.Off;
-            _cameraView.IsTorchOn = _torchRequested;
-            bool ok = await CameraPreviewFrameGrabber.TrySetTorchAsync(_cameraView, _torchRequested);
-            if (!ok && _torchRequested)
-            {
-                // Kamera henüz tam bağlanmadıysa 250ms sonra bir kez daha dene
-                await Task.Delay(250);
-                ok = await CameraPreviewFrameGrabber.TrySetTorchAsync(_cameraView, _torchRequested);
-            }
-            _flashBtn.Text = _torchRequested ? "Fener ✓" : "Fener";
-            _flashBtn.BackgroundColor = _torchRequested ? UiComponents.Amber : Color.FromArgb("#CC334155");
-            if (!ok && _torchRequested)
-            {
-                _statusHintLabel.Text = "Fener açılıyor — kamera hazır değilse 1 sn sonra tekrar dokunun.";
-            }
-        };
+        (_flashPill, _flashPillText) = MakeInteractivePill("⚡ Fener", 34, Color.FromArgb("#A60F172A"), Color.FromArgb("#38FFFFFF"), ToggleTorchAsync);
 
         var topBarGrid = new Grid
         {
-            ColumnSpacing = 6,
+            ColumnSpacing = 8,
             ColumnDefinitions =
             {
                 new ColumnDefinition(GridLength.Auto),
@@ -154,110 +152,183 @@ public class LiveCameraCapturePage : ContentPage
                 new ColumnDefinition(GridLength.Auto)
             }
         };
-        topBarGrid.Add(cancelBtn, 0, 0);
+        topBarGrid.Add(closeBtn, 0, 0);
         topBarGrid.Add(centerStack, 1, 0);
-        topBarGrid.Add(_flashBtn, 2, 0);
+        topBarGrid.Add(_flashPill, 2, 0);
 
         var topBar = new Border
         {
-            BackgroundColor = Color.FromArgb("#BB0F172A"),
+            BackgroundColor = Color.FromArgb("#9E090E1A"),
             StrokeThickness = 0,
-            Padding = new Thickness(10, 12),
+            Padding = new Thickness(14, 12, 14, 10),
             VerticalOptions = LayoutOptions.Start,
             Content = topBarGrid
         };
 
-        // --- ALT ÇUBUK: Canlı İpucu | Oto Çekim + Seçimi Temizle + Sistem Kamerası | Fotoğraf Çek ---
+        // --- ALT iOS KONTROL GÜVERTESİ ---
         _statusHintLabel = new Label
         {
-            Text = "Kamera hazırlanıyor... Yanlış nesne seçilirse ürünün üstüne dokunun.",
+            Text = "ArUco (mavi) ve ürün (yeşil) aranıyor — dokunarak hedef seçebilirsiniz",
             TextColor = Color.FromArgb("#E2E8F0"),
-            FontSize = 11.5,
+            FontSize = 11,
             HorizontalTextAlignment = TextAlignment.Center,
-            LineBreakMode = LineBreakMode.WordWrap
+            LineBreakMode = LineBreakMode.TailTruncation
         };
 
-        _markerModeBtn = UiComponents.StyledButton("Marker: Üstünde", Color.FromArgb("#CC0284C7"), height: 36, fontSize: 11.5);
-        _markerModeBtn.CornerRadius = 18;
-        _markerModeBtn.Clicked += (_, _) =>
+        (_markerChip, _markerChipText) = MakeInteractivePill(
+            "Marker: Üstünde",
+            30,
+            Color.FromArgb("#D90284C7"),
+            Color.FromArgb("#5538BDF8"),
+            () =>
+            {
+                _markerOnProduct = !_markerOnProduct;
+                _stableFrames = 0;
+                _smoother.Reset();
+                _overlayDrawable.AutoCaptureProgress = 0f;
+                _markerChipText.Text = _markerOnProduct ? "Marker: Üstünde" : "Marker: Yanda";
+                _markerChip.BackgroundColor = _markerOnProduct ? Color.FromArgb("#D90284C7") : Color.FromArgb("#B0334155");
+                _statusHintLabel.Text = _markerOnProduct
+                    ? "Mod: ArUco kutu üstünde (yeşil alan kart altını da kaplar)"
+                    : "Mod: ArUco kutunun yanında (masada)";
+                _overlayView.Invalidate();
+                return Task.CompletedTask;
+            });
+
+        (_autoChip, _autoChipText) = MakeInteractivePill(
+            "Oto: Kapalı",
+            30,
+            Color.FromArgb("#B0334155"),
+            Color.FromArgb("#33FFFFFF"),
+            () =>
+            {
+                _autoCaptureEnabled = !_autoCaptureEnabled;
+                _stableFrames = 0;
+                _overlayDrawable.AutoCaptureProgress = 0f;
+                _autoChipText.Text = _autoCaptureEnabled ? "Oto: Açık" : "Oto: Kapalı";
+                _autoChip.BackgroundColor = _autoCaptureEnabled ? Color.FromArgb("#D92563EB") : Color.FromArgb("#B0334155");
+                _overlayView.Invalidate();
+                return Task.CompletedTask;
+            });
+
+        (_clearTapChip, _) = MakeInteractivePill(
+            "Sıfırla",
+            30,
+            Color.FromArgb("#CC9A3412"),
+            Color.FromArgb("#55FB923C"),
+            () =>
+            {
+                _tapNormX = null;
+                _tapNormY = null;
+                _overlayDrawable.TapNormX = null;
+                _overlayDrawable.TapNormY = null;
+                _clearTapChip.IsVisible = false;
+                _stableFrames = 0;
+                _smoother.Reset();
+                _overlayView.Invalidate();
+                return Task.CompletedTask;
+            });
+        _clearTapChip.IsVisible = false;
+
+        var chipRow = new HorizontalStackLayout
         {
-            _markerOnProduct = !_markerOnProduct;
-            _stableFrames = 0;
-            _overlayDrawable.AutoCaptureProgress = 0f;
-            _markerModeBtn.Text = _markerOnProduct ? "Marker: Üstünde" : "Marker: Yanda";
-            _markerModeBtn.BackgroundColor = _markerOnProduct ? Color.FromArgb("#CC0284C7") : Color.FromArgb("#CC475569");
-            _statusHintLabel.Text = _markerOnProduct
-                ? "Mod: ArUco kutu üstünde (yeşil alan marker altını da kaplar)."
-                : "Mod: ArUco kutunun yanında (masada).";
-            _overlayView.Invalidate();
+            Spacing = 8,
+            HorizontalOptions = LayoutOptions.Center,
+            Children = { _markerChip, _autoChip, _clearTapChip }
         };
 
-        _autoCaptureBtn = UiComponents.StyledButton("Oto Çekim: Kapalı", Color.FromArgb("#CC334155"), height: 36, fontSize: 11.5);
-        _autoCaptureBtn.CornerRadius = 18;
-        _autoCaptureBtn.Clicked += (_, _) =>
+        // Sol: Sistem Kamerası kapsülü
+        var (sysCamPill, _) = MakeInteractivePill(
+            "Sistem",
+            36,
+            Color.FromArgb("#B01E293B"),
+            Color.FromArgb("#38FFFFFF"),
+            async () =>
+            {
+                await CloseAsync(new CapturedImageResult(
+                    Array.Empty<byte>(), "image/jpeg", "fallback.jpg",
+                    ErrorMessage: null,
+                    RequestSystemCameraFallback: true,
+                    MarkerOnProduct: _markerOnProduct));
+            });
+        sysCamPill.HorizontalOptions = LayoutOptions.Start;
+        sysCamPill.VerticalOptions = LayoutOptions.Center;
+
+        // Orta: Gerçek iOS Deklanşör Halkası (68x68 dış beyaz halka + 54x54 iç dolgu)
+        _shutterInner = new Border
         {
-            _autoCaptureEnabled = !_autoCaptureEnabled;
-            _stableFrames = 0;
-            _overlayDrawable.AutoCaptureProgress = 0f;
-            _autoCaptureBtn.Text = _autoCaptureEnabled ? "Oto Çekim: Açık" : "Oto Çekim: Kapalı";
-            _autoCaptureBtn.BackgroundColor = _autoCaptureEnabled ? UiComponents.AccentBlue : Color.FromArgb("#CC334155");
-            _overlayView.Invalidate();
+            WidthRequest = 54,
+            HeightRequest = 54,
+            BackgroundColor = Colors.White,
+            StrokeThickness = 0,
+            StrokeShape = new RoundRectangle { CornerRadius = 27 },
+            HorizontalOptions = LayoutOptions.Center,
+            VerticalOptions = LayoutOptions.Center,
+            InputTransparent = true
         };
 
-        _clearTapBtn = UiComponents.StyledButton("Seçimi Sıfırla", Color.FromArgb("#CC7C2D12"), height: 36, fontSize: 11.5);
-        _clearTapBtn.CornerRadius = 18;
-        _clearTapBtn.IsVisible = false;
-        _clearTapBtn.Clicked += (_, _) =>
+        _shutterOuter = new Border
         {
-            _tapNormX = null;
-            _tapNormY = null;
-            _overlayDrawable.TapNormX = null;
-            _overlayDrawable.TapNormY = null;
-            _clearTapBtn.IsVisible = false;
-            _stableFrames = 0;
-            _overlayView.Invalidate();
+            WidthRequest = 68,
+            HeightRequest = 68,
+            BackgroundColor = Colors.Transparent,
+            Stroke = Colors.White,
+            StrokeThickness = 3.5,
+            StrokeShape = new RoundRectangle { CornerRadius = 34 },
+            HorizontalOptions = LayoutOptions.Center,
+            VerticalOptions = LayoutOptions.Center,
+            Content = _shutterInner
+        };
+        SemanticProperties.SetDescription(_shutterOuter, "Ölçüm fotoğrafı çeker");
+        var shutterTap = new TapGestureRecognizer();
+        shutterTap.Tapped += async (_, _) =>
+        {
+            UiComponents.TryHapticClick();
+            try
+            {
+                await _shutterInner.ScaleToAsync(0.86, 45, Easing.CubicOut);
+                await _shutterInner.ScaleToAsync(1.0, 65, Easing.CubicOut);
+            }
+            catch { _shutterInner.Scale = 1.0; }
+            await CaptureNowAsync();
+        };
+        _shutterOuter.GestureRecognizers.Add(shutterTap);
+
+        // Sağ: Durum göstergesi (deklanşörü tam ortada dengeler)
+        _readyIndicatorText = new Label
+        {
+            Text = "Aranıyor",
+            FontSize = 11.5,
+            FontAttributes = FontAttributes.Bold,
+            TextColor = Color.FromArgb("#94A3B8"),
+            HorizontalOptions = LayoutOptions.End,
+            VerticalOptions = LayoutOptions.Center
         };
 
-        var nativeCamBtn = UiComponents.StyledButton("Sistem Kamerası", Color.FromArgb("#CC334155"), height: 36, fontSize: 11.5);
-        nativeCamBtn.CornerRadius = 18;
-        nativeCamBtn.Clicked += async (_, _) =>
+        var shutterRow = new Grid
         {
-            await CloseAsync(new CapturedImageResult(
-                Array.Empty<byte>(), "image/jpeg", "fallback.jpg",
-                ErrorMessage: null,
-                RequestSystemCameraFallback: true,
-                MarkerOnProduct: _markerOnProduct));
-        };
-
-        var modeRow = UiComponents.TwoColGrid(_markerModeBtn, _autoCaptureBtn, spacing: 8);
-
-        var secondaryRow = new Grid
-        {
-            ColumnSpacing = 8,
+            HeightRequest = 72,
             ColumnDefinitions =
             {
                 new ColumnDefinition(GridLength.Star),
-                new ColumnDefinition(GridLength.Auto)
+                new ColumnDefinition(GridLength.Auto),
+                new ColumnDefinition(GridLength.Star)
             }
         };
-        secondaryRow.Add(nativeCamBtn, 0, 0);
-        secondaryRow.Add(_clearTapBtn, 1, 0);
-
-        _captureBtn = UiComponents.StyledButton("Fotoğraf Çek", UiComponents.BrandPrimary, height: 50, fontSize: 15);
-        _captureBtn.CornerRadius = 25;
-        SemanticProperties.SetDescription(_captureBtn, "Canlı kamera önizlemesinden ölçüm fotoğrafı çeker");
-        _captureBtn.Clicked += async (_, _) => await CaptureNowAsync();
+        shutterRow.Add(sysCamPill, 0, 0);
+        shutterRow.Add(_shutterOuter, 1, 0);
+        shutterRow.Add(_readyIndicatorText, 2, 0);
 
         var bottomBar = new Border
         {
-            BackgroundColor = Color.FromArgb("#BB0F172A"),
+            BackgroundColor = Color.FromArgb("#B8090E1A"),
             StrokeThickness = 0,
-            Padding = new Thickness(14, 10, 14, 20),
+            Padding = new Thickness(18, 10, 18, 18),
             VerticalOptions = LayoutOptions.End,
             Content = new VerticalStackLayout
             {
-                Spacing = 8,
-                Children = { _statusHintLabel, modeRow, secondaryRow, _captureBtn }
+                Spacing = 10,
+                Children = { _statusHintLabel, chipRow, shutterRow }
             }
         };
 
@@ -269,15 +340,124 @@ public class LiveCameraCapturePage : ContentPage
 
     public Task<CapturedImageResult?> WaitForResultAsync() => _tcs.Task;
 
-    private static Label MakeStatusPill(string text, Color bg) => new()
+    private async Task ToggleTorchAsync()
     {
-        Text = text,
-        FontSize = 11,
-        FontAttributes = FontAttributes.Bold,
-        TextColor = Colors.White,
-        BackgroundColor = bg,
-        Padding = new Thickness(8, 3)
-    };
+        _torchRequested = !_torchRequested;
+        _cameraView.CameraFlashMode = CameraFlashMode.Off;
+        _cameraView.IsTorchOn = _torchRequested;
+        bool ok = await CameraPreviewFrameGrabber.TrySetTorchAsync(_cameraView, _torchRequested);
+        if (!ok && _torchRequested)
+        {
+            await Task.Delay(250);
+            ok = await CameraPreviewFrameGrabber.TrySetTorchAsync(_cameraView, _torchRequested);
+        }
+        _flashPillText.Text = _torchRequested ? "⚡ Açık" : "⚡ Fener";
+        _flashPill.BackgroundColor = _torchRequested ? UiComponents.Amber : Color.FromArgb("#A60F172A");
+        if (!ok && _torchRequested)
+        {
+            _statusHintLabel.Text = "Fener açılıyor — kamera hazır değilse 1 sn sonra tekrar dokunun.";
+        }
+    }
+
+    private static (Border Pill, Label Text) MakeStatusBadge(string text, Color bg)
+    {
+        var lbl = new Label
+        {
+            Text = text,
+            FontSize = 10.5,
+            FontAttributes = FontAttributes.Bold,
+            TextColor = Colors.White
+        };
+        var pill = new Border
+        {
+            BackgroundColor = bg,
+            StrokeThickness = 0,
+            StrokeShape = new RoundRectangle { CornerRadius = 10 },
+            Padding = new Thickness(8, 3),
+            Content = lbl
+        };
+        return (pill, lbl);
+    }
+
+    private static Border MakeCircleIconPill(string glyph, double size, Color bg, Color stroke, Func<Task> onTap)
+    {
+        var border = new Border
+        {
+            WidthRequest = size,
+            HeightRequest = size,
+            BackgroundColor = bg,
+            Stroke = stroke,
+            StrokeThickness = 1,
+            StrokeShape = new RoundRectangle { CornerRadius = size * 0.5 },
+            VerticalOptions = LayoutOptions.Center,
+            Content = new Label
+            {
+                Text = glyph,
+                FontSize = 15,
+                FontAttributes = FontAttributes.Bold,
+                TextColor = Colors.White,
+                HorizontalTextAlignment = TextAlignment.Center,
+                VerticalTextAlignment = TextAlignment.Center
+            }
+        };
+        var tap = new TapGestureRecognizer();
+        tap.Tapped += async (_, _) =>
+        {
+            UiComponents.TryHapticClick();
+            try
+            {
+                await border.ScaleToAsync(0.92, 45, Easing.CubicOut);
+                await border.ScaleToAsync(1.0, 60, Easing.CubicOut);
+            }
+            catch { border.Scale = 1.0; }
+            await onTap();
+        };
+        border.GestureRecognizers.Add(tap);
+        return border;
+    }
+
+    private static (Border Pill, Label Text) MakeInteractivePill(
+        string text,
+        double height,
+        Color bg,
+        Color stroke,
+        Func<Task> onTap)
+    {
+        var lbl = new Label
+        {
+            Text = text,
+            FontSize = 11.5,
+            FontAttributes = FontAttributes.Bold,
+            TextColor = Colors.White,
+            HorizontalTextAlignment = TextAlignment.Center,
+            VerticalTextAlignment = TextAlignment.Center
+        };
+        var border = new Border
+        {
+            HeightRequest = height,
+            BackgroundColor = bg,
+            Stroke = stroke,
+            StrokeThickness = 1,
+            StrokeShape = new RoundRectangle { CornerRadius = height * 0.5 },
+            Padding = new Thickness(12, 0),
+            VerticalOptions = LayoutOptions.Center,
+            Content = lbl
+        };
+        var tap = new TapGestureRecognizer();
+        tap.Tapped += async (_, _) =>
+        {
+            UiComponents.TryHapticClick();
+            try
+            {
+                await border.ScaleToAsync(0.95, 45, Easing.CubicOut);
+                await border.ScaleToAsync(1.0, 60, Easing.CubicOut);
+            }
+            catch { border.Scale = 1.0; }
+            await onTap();
+        };
+        border.GestureRecognizers.Add(tap);
+        return (border, lbl);
+    }
 
     private void OnOverlayTapped(object? sender, TouchEventArgs e)
     {
@@ -287,15 +467,16 @@ public class LiveCameraCapturePage : ContentPage
         if (w <= 1 || h <= 1) return;
 
         var pt = e.Touches[0];
-        // Üst/alt kontrol çubuğu alanındaki tıklamaları yoksay
-        if (pt.Y < 75 || pt.Y > h - 145) return;
+        if (pt.Y < 75 || pt.Y > h - 155) return;
 
+        UiComponents.TryHapticClick();
         _tapNormX = Math.Clamp(pt.X / w, 0.02, 0.98);
         _tapNormY = Math.Clamp(pt.Y / h, 0.02, 0.98);
         _overlayDrawable.TapNormX = _tapNormX;
         _overlayDrawable.TapNormY = _tapNormY;
-        _clearTapBtn.IsVisible = true;
+        _clearTapChip.IsVisible = true;
         _stableFrames = 0;
+        _smoother.Reset();
         _overlayDrawable.AutoCaptureProgress = 0f;
         _statusHintLabel.Text = "Ürün hedeflendi — yeşil alan bu nesneye kilitleniyor...";
         _overlayView.Invalidate();
@@ -304,6 +485,14 @@ public class LiveCameraCapturePage : ContentPage
     protected override async void OnAppearing()
     {
         base.OnAppearing();
+#if ANDROID
+        try
+        {
+            if (Microsoft.Maui.ApplicationModel.Platform.CurrentActivity is { } act)
+                act.RequestedOrientation = Android.Content.PM.ScreenOrientation.Portrait;
+        }
+        catch { }
+#endif
         await StartPreviewAndLiveDetectAsync();
     }
 
@@ -327,12 +516,10 @@ public class LiveCameraCapturePage : ContentPage
         _lifecycleCts = new CancellationTokenSource();
         var ct = _lifecycleCts.Token;
 
-        // Canlı analiz döngüsünü KOŞULSUZ başlat (StartCameraPreview hata verse bile önizleme akışı çalışmaya devam eder)
         _ = Task.Run(() => RunLiveDetectionLoopAsync(ct), ct);
 
         try
         {
-            // Modal 2./3. açılışlarda Handler bağlanana kadar bekle (Unable to retrieve Handler hatasını önler)
             for (int wait = 0; wait < 50 && _cameraView.Handler == null && !ct.IsCancellationRequested; wait++)
             {
                 await Task.Delay(50, ct);
@@ -365,7 +552,6 @@ public class LiveCameraCapturePage : ContentPage
         }
         catch (Exception ex)
         {
-            // CameraView bazen ConnectHandler içinde önizlemeyi kendisi başlatmış olabilir; canlı analiz yine de aktiftir
             _logger.Error("Canlı kamera önizleme başlatma uyarısı", ex);
         }
     }
@@ -373,7 +559,6 @@ public class LiveCameraCapturePage : ContentPage
     private async Task RunLiveDetectionLoopAsync(CancellationToken ct)
     {
         bool isSide = _stage == CameraCaptureStage.SideProfileView;
-        // Önizleme yüzeyinin hazır olması için kısa bekleme
         try { await Task.Delay(350, ct); } catch (OperationCanceledException) { return; }
 
         while (!ct.IsCancellationRequested && !_closed)
@@ -386,11 +571,10 @@ public class LiveCameraCapturePage : ContentPage
 
             try
             {
-                // Yan açıda uzaktaki 5x5 cm ArUco'nun net okunabilmesi için 840px / kalite 80
-                var snap = await CameraPreviewFrameGrabber.GrabPreviewJpegAsync(_cameraView, maxEdgePx: 840, jpegQuality: 80);
+                var snap = await CameraPreviewFrameGrabber.GrabPreviewJpegAsync(_cameraView, maxEdgePx: 720, jpegQuality: 76);
                 if (snap == null || snap.JpegBytes.Length == 0)
                 {
-                    await Task.Delay(250, ct);
+                    await Task.Delay(220, ct);
                     continue;
                 }
 
@@ -398,19 +582,22 @@ public class LiveCameraCapturePage : ContentPage
                 using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 reqCts.CancelAfter(TimeSpan.FromSeconds(3));
 
-                var det = await _apiService.LiveDetectFrameAsync(
+                var rawDet = await _apiService.LiveDetectFrameAsync(
                     snap.JpegBytes,
                     isSideView: isSide,
                     tapX: _tapNormX,
                     tapY: _tapNormY,
                     markerOnProduct: _markerOnProduct,
+                    expectedHorizCm1: isSide ? _expectedHorizCm1 : null,
+                    expectedHorizCm2: isSide ? _expectedHorizCm2 : null,
                     ct: reqCts.Token);
 
                 if (ct.IsCancellationRequested || _closed || _isCapturing)
                     break;
 
-                if (det != null)
+                if (rawDet != null)
                 {
+                    var det = _smoother.Filter(rawDet, isSide);
                     bool triggerAuto = EvaluateStability(det);
                     await MainThread.InvokeOnMainThreadAsync(() => ApplyLiveDetectionToUi(det));
                     if (triggerAuto)
@@ -427,16 +614,16 @@ public class LiveCameraCapturePage : ContentPage
             catch (Exception ex)
             {
                 _logger.Error("Canlı kare tespit döngüsü uyarısı", ex);
-                try { await Task.Delay(500, ct); } catch (OperationCanceledException) { break; }
+                try { await Task.Delay(400, ct); } catch (OperationCanceledException) { break; }
             }
 
-            try { await Task.Delay(160, ct); } catch (OperationCanceledException) { break; }
+            try { await Task.Delay(80, ct); } catch (OperationCanceledException) { break; }
         }
     }
 
     private bool EvaluateStability(LiveDetectResponseDto det)
     {
-        if (!_autoCaptureEnabled || !det.MarkerDetected || !det.ProductDetected || det.ProductQuadNorm is not { Count: >= 8 })
+        if (!_autoCaptureEnabled || !det.MarkerDetected || !det.ProductDetected || det.Confidence < 0.50 || det.ProductQuadNorm is not { Count: >= 8 })
         {
             _stableFrames = 0;
             _overlayDrawable.AutoCaptureProgress = 0f;
@@ -469,53 +656,57 @@ public class LiveCameraCapturePage : ContentPage
 
         if (det.MarkerDetected)
         {
-            _arucoBadge.Text = $"ArUco #{det.MarkerId ?? 0} ✓";
-            _arucoBadge.BackgroundColor = Color.FromArgb("#0284C7");
+            _arucoPillText.Text = $"ArUco #{det.MarkerId ?? 0} ✓";
+            _arucoPill.BackgroundColor = Color.FromArgb("#CC0284C7");
         }
         else
         {
-            _arucoBadge.Text = "ArUco ✗";
-            _arucoBadge.BackgroundColor = Color.FromArgb("#475569");
+            _arucoPillText.Text = "ArUco ✗";
+            _arucoPill.BackgroundColor = Color.FromArgb("#99334155");
         }
 
         if (det.ProductDetected)
         {
-            _productBadge.Text = "Ürün ✓";
-            _productBadge.BackgroundColor = UiComponents.Emerald;
+            _productPillText.Text = "Ürün ✓";
+            _productPill.BackgroundColor = Color.FromArgb("#CC059669");
         }
         else
         {
-            _productBadge.Text = "Ürün ✗";
-            _productBadge.BackgroundColor = Color.FromArgb("#475569");
+            _productPillText.Text = "Ürün ✗";
+            _productPill.BackgroundColor = Color.FromArgb("#99334155");
         }
 
         if (det.ProductDetected && det.EstimatedPrimaryCm.HasValue)
         {
+            _lastEstimatedPrimaryCm = det.EstimatedPrimaryCm;
+            _lastEstimatedSecondaryCm = det.EstimatedSecondaryCm;
             bool isSide = _stage == CameraCaptureStage.SideProfileView;
-            _liveDimsBadge.Text = isSide
+            _dimsPillText.Text = isSide
                 ? $"H≈{det.EstimatedPrimaryCm.Value:0.0} cm"
                 : det.EstimatedSecondaryCm.HasValue
-                    ? $"{det.EstimatedPrimaryCm.Value:0.0}×{det.EstimatedSecondaryCm.Value:0.0} cm"
+                    ? $"{det.EstimatedPrimaryCm.Value:0.0}×{det.EstimatedSecondaryCm.Value:0.0}"
                     : $"{det.EstimatedPrimaryCm.Value:0.0} cm";
-            _liveDimsBadge.IsVisible = true;
+            _dimsPill.IsVisible = true;
         }
         else
         {
-            _liveDimsBadge.IsVisible = false;
+            _dimsPill.IsVisible = false;
         }
 
         bool ready = det.MarkerDetected && det.ProductDetected;
         if (!_isCapturing)
         {
-            _captureBtn.BackgroundColor = ready ? UiComponents.Emerald : UiComponents.BrandPrimary;
-            _captureBtn.Text = ready ? "Fotoğraf Çek ✓" : "Fotoğraf Çek";
+            _shutterInner.BackgroundColor = ready ? Color.FromArgb("#10B981") : Colors.White;
+            _shutterOuter.Stroke = ready ? Color.FromArgb("#34D399") : Colors.White;
+            _readyIndicatorText.Text = ready ? "Hazır ✓" : "Aranıyor";
+            _readyIndicatorText.TextColor = ready ? Color.FromArgb("#34D399") : Color.FromArgb("#94A3B8");
         }
 
         if (!string.IsNullOrWhiteSpace(det.StatusHint))
         {
             _statusHintLabel.Text = _autoCaptureEnabled && ready
-                ? $"{det.StatusHint} • Oto çekim hazırlanıyor ({_stableFrames}/{RequiredStableFrames})..."
-                : $"{det.StatusHint} • Farklı nesne için ekrana dokunun.";
+                ? $"{det.StatusHint} • Oto ({_stableFrames}/{RequiredStableFrames})"
+                : det.StatusHint;
         }
 
         _overlayView.Invalidate();
@@ -562,8 +753,9 @@ public class LiveCameraCapturePage : ContentPage
     {
         if (_isCapturing || _closed) return;
         _isCapturing = true;
-        _captureBtn.IsEnabled = false;
-        _captureBtn.Text = "Çekiliyor...";
+        _shutterInner.BackgroundColor = Color.FromArgb("#94A3B8");
+        _readyIndicatorText.Text = "Çekiliyor";
+        _readyIndicatorText.TextColor = Colors.White;
 
         try
         {
@@ -572,12 +764,12 @@ public class LiveCameraCapturePage : ContentPage
         catch (Exception ex)
         {
             _isCapturing = false;
-            _captureBtn.IsEnabled = true;
-            _captureBtn.Text = "Fotoğraf Çek";
+            _shutterInner.BackgroundColor = Colors.White;
+            _readyIndicatorText.Text = "Tekrar";
             _logger.Error("Canlı kamera çekim hatası", ex);
             await DisplayAlertAsync(
                 "Kamera Hatası",
-                $"Fotoğraf çekilemedi: {ex.Message}\n'Sistem Kamerası' butonunu deneyebilirsiniz.",
+                $"Fotoğraf çekilemedi: {ex.Message}\n'Sistem' butonunu deneyebilirsiniz.",
                 "Tamam");
         }
     }
@@ -589,7 +781,6 @@ public class LiveCameraCapturePage : ContentPage
         _lifecycleCts?.Cancel();
         _cameraView.MediaCaptured -= OnMediaCaptured;
 
-        // CameraX UnbindAll mutlaka MainThread üzerinde çağrılmalıdır!
         await StopCameraOnMainThreadAsync(disconnect: true);
         _tcs.TrySetResult(result);
 
@@ -619,12 +810,243 @@ public class LiveCameraCapturePage : ContentPage
                 TapNormX: _tapNormX,
                 TapNormY: _tapNormY,
                 PreviewAspect: aspect,
-                MarkerOnProduct: _markerOnProduct));
+                MarkerOnProduct: _markerOnProduct,
+                EstimatedPrimaryCm: _lastEstimatedPrimaryCm,
+                EstimatedSecondaryCm: _lastEstimatedSecondaryCm));
         }
         catch (Exception ex)
         {
             _logger.Error("MediaCaptured okuma hatası", ex);
             await CloseAsync(new CapturedImageResult(Array.Empty<byte>(), "image/jpeg", "capture.jpg", ex.Message));
+        }
+    }
+
+    /// <summary>
+    /// Seçenek 1 — Zamansal EMA yumuşatma + tek karelik zıplama reddi (hysteresis)
+    /// + 2 kareye kadar titreme önleyici tutma (hold-through).
+    /// </summary>
+    private sealed class LiveOverlaySmoother
+    {
+        private double[]? _smoothMarkerQuad;
+        private int? _lastMarkerId;
+        private int _markerMissCount;
+
+        private double[]? _smoothProductQuad;
+        private double? _smoothPrimaryCm;
+        private double? _smoothSecondaryCm;
+        private double _smoothConfidence;
+        private string _lastStatusHint = string.Empty;
+        private string? _lastMethod;
+        private double? _lastPpm;
+        private int _productMissCount;
+
+        private double[]? _pendingProductQuad;
+        private double? _pendingPrimaryCm;
+
+        public void Reset()
+        {
+            _smoothMarkerQuad = null;
+            _lastMarkerId = null;
+            _markerMissCount = 0;
+            _smoothProductQuad = null;
+            _smoothPrimaryCm = null;
+            _smoothSecondaryCm = null;
+            _smoothConfidence = 0;
+            _lastStatusHint = string.Empty;
+            _lastMethod = null;
+            _lastPpm = null;
+            _productMissCount = 0;
+            _pendingProductQuad = null;
+            _pendingPrimaryCm = null;
+        }
+
+        public LiveDetectResponseDto Filter(LiveDetectResponseDto raw, bool isSideView)
+        {
+            // 1. ArUco marker (mavi) yumuşatma
+            if (raw.MarkerDetected && raw.MarkerQuadNorm is { Count: 8 })
+            {
+                _markerMissCount = 0;
+                _lastMarkerId = raw.MarkerId;
+                var rawM = ToArray8(raw.MarkerQuadNorm);
+                if (_smoothMarkerQuad != null && CenterDist(_smoothMarkerQuad, rawM) < 0.18)
+                {
+                    BlendInPlace(_smoothMarkerQuad, rawM, alpha: 0.55);
+                }
+                else
+                {
+                    _smoothMarkerQuad = rawM;
+                }
+            }
+            else
+            {
+                _markerMissCount++;
+                if (_markerMissCount > 1)
+                {
+                    _smoothMarkerQuad = null;
+                    _smoothProductQuad = null;
+                    _pendingProductQuad = null;
+                    _productMissCount = 0;
+                }
+            }
+
+            // 2. Ürün (yeşil) yumuşatma + tek karelik sıçrama reddi
+            bool acceptedFreshProduct = false;
+            if (_smoothMarkerQuad != null && raw.ProductDetected && raw.ProductQuadNorm is { Count: 8 })
+            {
+                _productMissCount = 0;
+                var rawP = ToArray8(raw.ProductQuadNorm);
+
+                if (_smoothProductQuad == null)
+                {
+                    _smoothProductQuad = rawP;
+                    _smoothPrimaryCm = raw.EstimatedPrimaryCm;
+                    _smoothSecondaryCm = raw.EstimatedSecondaryCm;
+                    _smoothConfidence = raw.Confidence;
+                    _lastStatusHint = raw.StatusHint;
+                    _lastMethod = raw.Method;
+                    _lastPpm = raw.Ppm;
+                    _pendingProductQuad = null;
+                    acceptedFreshProduct = true;
+                }
+                else if (IsBigJump(_smoothProductQuad, rawP, _smoothPrimaryCm, raw.EstimatedPrimaryCm))
+                {
+                    // Tek karelik büyük sıçrama: hemen ekrana yansıtma, 2. ardışık kare onayını bekle!
+                    if (_pendingProductQuad != null &&
+                        !IsBigJump(_pendingProductQuad, rawP, _pendingPrimaryCm, raw.EstimatedPrimaryCm))
+                    {
+                        BlendInPlace(_smoothProductQuad, rawP, alpha: 0.72);
+                        _smoothPrimaryCm = BlendNullable(_smoothPrimaryCm, raw.EstimatedPrimaryCm, 0.70);
+                        _smoothSecondaryCm = BlendNullable(_smoothSecondaryCm, raw.EstimatedSecondaryCm, 0.70);
+                        _smoothConfidence = raw.Confidence;
+                        _lastStatusHint = raw.StatusHint;
+                        _lastMethod = raw.Method;
+                        _lastPpm = raw.Ppm;
+                        _pendingProductQuad = null;
+                        acceptedFreshProduct = true;
+                    }
+                    else
+                    {
+                        _pendingProductQuad = rawP;
+                        _pendingPrimaryCm = raw.EstimatedPrimaryCm;
+                    }
+                }
+                else
+                {
+                    // Normal sürekli takip: akıcı EMA yumuşatma
+                    _pendingProductQuad = null;
+                    BlendInPlace(_smoothProductQuad, rawP, alpha: 0.42);
+                    _smoothPrimaryCm = BlendNullable(_smoothPrimaryCm, raw.EstimatedPrimaryCm, 0.38);
+                    _smoothSecondaryCm = BlendNullable(_smoothSecondaryCm, raw.EstimatedSecondaryCm, 0.38);
+                    _smoothConfidence = _smoothConfidence * 0.5 + raw.Confidence * 0.5;
+                    _lastStatusHint = raw.StatusHint;
+                    _lastMethod = raw.Method;
+                    _lastPpm = raw.Ppm;
+                    acceptedFreshProduct = true;
+                }
+            }
+            else
+            {
+                _productMissCount++;
+                _pendingProductQuad = null;
+                if (_productMissCount > 2 || _smoothMarkerQuad == null)
+                {
+                    _smoothProductQuad = null;
+                    _smoothPrimaryCm = null;
+                    _smoothSecondaryCm = null;
+                }
+            }
+
+            bool hasMarker = _smoothMarkerQuad != null;
+            bool hasProduct = hasMarker && _smoothProductQuad != null;
+            List<double>? outProductQuad = hasProduct ? new List<double>(_smoothProductQuad!) : null;
+
+            List<double>? outPolygon = null;
+            if (hasProduct)
+            {
+                // Yan çekimde her zaman ArUco-kilitli net dikdörtgeni çiz; üst çekimde zıplama/tutma anında yumuşak kutuyu koru
+                outPolygon = (!isSideView && acceptedFreshProduct && raw.ProductPolygonNorm is { Count: >= 6 })
+                    ? raw.ProductPolygonNorm
+                    : outProductQuad;
+            }
+
+            string hint = hasProduct
+                ? (string.IsNullOrWhiteSpace(_lastStatusHint) ? raw.StatusHint : _lastStatusHint)
+                : raw.StatusHint;
+
+            return new LiveDetectResponseDto
+            {
+                MarkerDetected = hasMarker,
+                MarkerId = hasMarker ? _lastMarkerId : null,
+                MarkerQuadNorm = hasMarker ? new List<double>(_smoothMarkerQuad!) : null,
+                ProductDetected = hasProduct,
+                ProductQuadNorm = outProductQuad,
+                ProductPolygonNorm = outPolygon,
+                EstimatedPrimaryCm = hasProduct ? _smoothPrimaryCm : null,
+                EstimatedSecondaryCm = hasProduct ? _smoothSecondaryCm : null,
+                Ppm = hasProduct ? _lastPpm : raw.Ppm,
+                Confidence = hasProduct ? _smoothConfidence : raw.Confidence,
+                Method = hasProduct ? _lastMethod : raw.Method,
+                StatusHint = hint
+            };
+        }
+
+        private static double[] ToArray8(IReadOnlyList<double> src) =>
+            new[] { src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7] };
+
+        private static void BlendInPlace(double[] cur, double[] next, double alpha)
+        {
+            double inv = 1.0 - alpha;
+            for (int i = 0; i < 8; i++)
+                cur[i] = cur[i] * inv + next[i] * alpha;
+        }
+
+        private static double? BlendNullable(double? cur, double? next, double alpha)
+        {
+            if (!next.HasValue) return cur;
+            if (!cur.HasValue) return next;
+            return Math.Round(cur.Value * (1.0 - alpha) + next.Value * alpha, 1);
+        }
+
+        private static double CenterDist(double[] a, double[] b)
+        {
+            double acx = (a[0] + a[2] + a[4] + a[6]) * 0.25;
+            double acy = (a[1] + a[3] + a[5] + a[7]) * 0.25;
+            double bcx = (b[0] + b[2] + b[4] + b[6]) * 0.25;
+            double bcy = (b[1] + b[3] + b[5] + b[7]) * 0.25;
+            double dx = acx - bcx;
+            double dy = acy - bcy;
+            return Math.Sqrt(dx * dx + dy * dy);
+        }
+
+        private static double QuadArea(double[] q)
+        {
+            double s = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                int j = (i + 1) % 4;
+                s += q[i * 2] * q[j * 2 + 1] - q[j * 2] * q[i * 2 + 1];
+            }
+            return Math.Abs(s) * 0.5;
+        }
+
+        private static bool IsBigJump(double[] a, double[] b, double? dimA, double? dimB)
+        {
+            if (CenterDist(a, b) >= 0.11)
+                return true;
+
+            double areaA = Math.Max(1e-5, QuadArea(a));
+            double areaB = Math.Max(1e-5, QuadArea(b));
+            double ratio = areaB / areaA;
+            if (ratio < 0.62 || ratio > 1.62)
+                return true;
+
+            if (dimA.HasValue && dimB.HasValue && dimA.Value > 0.5)
+            {
+                if (Math.Abs(dimB.Value - dimA.Value) / dimA.Value > 0.26)
+                    return true;
+            }
+
+            return false;
         }
     }
 }

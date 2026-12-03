@@ -14,6 +14,8 @@ public class ProductMeasurementPage : ContentPage
     private readonly IWarehouseApiService _apiService;
     private readonly IFileLoggerService _logger;
     private static readonly TurkishDecimalConverter DecimalConv = new();
+    private double? _lastTopLivePrimaryCm;
+    private double? _lastTopLiveSecondaryCm;
 
     public ProductMeasurementPage(ProductMeasurementViewModel viewModel, IWarehouseApiService apiService, IFileLoggerService logger)
     {
@@ -63,7 +65,7 @@ public class ProductMeasurementPage : ContentPage
         var adjustTopBtn = UiComponents.OutlineButton("Üst Kutuyu Düzelt", height: 38, fontSize: 12);
         adjustTopBtn.Clicked += async (_, _) => await OpenBoxAdjustAsync(isTop: true);
 
-        var adjustSideBtn = UiComponents.OutlineButton("Yan Kutuyu Düzelt", height: 38, fontSize: 12);
+        var adjustSideBtn = UiComponents.OutlineButton("Yan Yükseklik / Kumpas", height: 38, fontSize: 12);
         adjustSideBtn.Clicked += async (_, _) => await OpenBoxAdjustAsync(isTop: false);
 
         var confLabel = new Label
@@ -78,11 +80,19 @@ public class ProductMeasurementPage : ContentPage
 
         var verificationCard = UiComponents.Card(
             "Ölçüm Doğrulama (Mavi: ArUco • Yeşil: Ürün)",
-            "Yeşil kutu yanlış yeri seçtiyse 'Kutuyu Düzelt' ile 4 köşeyi parmağınızla ürünün kenarlarına sürükleyin.",
+            "Yeşil kutu yanlış yeri seçtiyse 'Kutuyu Düzelt' veya 'Yan Yükseklik / Kumpas' ile 1 saniyede düzeltebilirsiniz.",
             verifiedGrid,
             UiComponents.TwoColGrid(adjustTopBtn, adjustSideBtn, spacing: 8),
             confLabel);
         verificationCard.SetBinding(VisualElement.IsVisibleProperty, nameof(ProductMeasurementViewModel.HasVerifiedPreviews));
+        verificationCard.PropertyChanged += async (_, args) =>
+        {
+            if (args.PropertyName == nameof(VisualElement.IsVisible) && verificationCard.IsVisible)
+            {
+                await UiComponents.AnimateEntranceAsync(verificationCard);
+                await UiComponents.AnimatePulseAsync(verificationCard, withHaptic: true);
+            }
+        };
 
         // --- Adım 2: Ölçülen Boyutlar (2x2 Etiketli Grid) & Hacim Özeti ---
         var widthEntry = MakeDecimalEntry("0.0", nameof(ProductMeasurementViewModel.Width));
@@ -343,7 +353,7 @@ public class ProductMeasurementPage : ContentPage
             }
 
             var modal = new MeasurementBoxAdjustPage(isTop, bytes, rw, rh, ppm, quadNorm, altQuads);
-            await Navigation.PushModalAsync(modal);
+            await AppModalNav.PushModalAsync(modal);
             var adjusted = await modal.WaitForResultAsync();
             if (adjusted != null)
                 _vm.ApplyManualBoxAdjustment(isTop, adjusted);
@@ -371,13 +381,29 @@ public class ProductMeasurementPage : ContentPage
             if (!granted)
             {
                 _vm.StatusMessage = permError ?? "Kamera izni verilmedi.";
-                await DisplayAlertAsync("Kamera İzni Gerekli", _vm.StatusMessage, "Tamam");
+                await AppModalNav.DisplayAlertAsync("Kamera İzni Gerekli", _vm.StatusMessage, "Tamam");
                 return;
             }
 
             var stage = isTop ? CameraCaptureStage.TopDownView : CameraCaptureStage.SideProfileView;
-            var modal = new LiveCameraCapturePage(stage, _apiService, _logger);
-            await Navigation.PushModalAsync(modal);
+            double? exp1 = null;
+            double? exp2 = null;
+            if (!isTop)
+            {
+                if (_lastTopLivePrimaryCm is >= 1.5 && _lastTopLiveSecondaryCm is >= 1.5)
+                {
+                    exp1 = _lastTopLivePrimaryCm;
+                    exp2 = _lastTopLiveSecondaryCm;
+                }
+                else if (_vm.Width >= 1.5m && _vm.Length >= 1.5m)
+                {
+                    exp1 = (double)_vm.Width;
+                    exp2 = (double)_vm.Length;
+                }
+            }
+
+            var modal = new LiveCameraCapturePage(stage, _apiService, _logger, exp1, exp2);
+            await AppModalNav.PushModalAsync(modal);
             var img = await modal.WaitForResultAsync();
 
             if (img != null && img.RequestSystemCameraFallback)
@@ -387,7 +413,14 @@ public class ProductMeasurementPage : ContentPage
             }
 
             if (img != null && img.IsSuccess)
+            {
+                if (isTop && img.EstimatedPrimaryCm is >= 1.5 && img.EstimatedSecondaryCm is >= 1.5)
+                {
+                    _lastTopLivePrimaryCm = img.EstimatedPrimaryCm;
+                    _lastTopLiveSecondaryCm = img.EstimatedSecondaryCm;
+                }
                 _vm.SetCapturedImage(isTop, img);
+            }
             else if (img?.ErrorMessage != null)
                 _vm.StatusMessage = img.ErrorMessage;
         }
@@ -410,12 +443,12 @@ public class ProductMeasurementPage : ContentPage
             if (!granted)
             {
                 _vm.StatusMessage = permError ?? "Kamera izni verilmedi.";
-                await DisplayAlertAsync("Kamera İzni Gerekli", _vm.StatusMessage, "Tamam");
+                await AppModalNav.DisplayAlertAsync("Kamera İzni Gerekli", _vm.StatusMessage, "Tamam");
                 return;
             }
 
             var modal = new LiveBarcodeScannerPage("Ürün Etiket / Barkod Tarama", BarcodeScanMode.ProductLabel);
-            await Navigation.PushModalAsync(modal);
+            await AppModalNav.PushModalAsync(modal);
             var code = await modal.WaitForCodeAsync();
             if (!string.IsNullOrWhiteSpace(code))
             {
