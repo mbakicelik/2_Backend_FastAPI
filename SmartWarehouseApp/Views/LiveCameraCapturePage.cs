@@ -75,6 +75,10 @@ public class LiveCameraCapturePage : ContentPage
     // Seçenek 1: Zamansal EMA yumuşatma + tek karelik zıplama reddi
     private readonly LiveOverlaySmoother _smoother = new();
 
+    // Android CameraX ardışık iki oturum arasında donanımı asenkron serbest bıraktığı için minimum bekleme
+    private static DateTime _lastCameraClosedUtc = DateTime.MinValue;
+    private const int MinCameraReopenCooldownMs = 450;
+
     public LiveCameraCapturePage(
         CameraCaptureStage stage,
         IWarehouseApiService apiService,
@@ -520,6 +524,14 @@ public class LiveCameraCapturePage : ContentPage
 
         try
         {
+            // Ardışık 2 kamera oturumu arasında Android CameraX donanım serbest bırakma penceresi
+            var elapsedSinceCloseMs = (DateTime.UtcNow - _lastCameraClosedUtc).TotalMilliseconds;
+            if (elapsedSinceCloseMs >= 0 && elapsedSinceCloseMs < MinCameraReopenCooldownMs)
+            {
+                int waitMs = (int)Math.Ceiling(MinCameraReopenCooldownMs - elapsedSinceCloseMs);
+                await Task.Delay(waitMs, ct);
+            }
+
             for (int wait = 0; wait < 50 && _cameraView.Handler == null && !ct.IsCancellationRequested; wait++)
             {
                 await Task.Delay(50, ct);
@@ -538,7 +550,18 @@ public class LiveCameraCapturePage : ContentPage
                     _cameraView.SelectedCamera = rear;
                 }
 
-                await _cameraView.StartCameraPreview(ct);
+                try
+                {
+                    await _cameraView.StartCameraPreview(ct);
+                }
+                catch (Exception firstEx) when (!ct.IsCancellationRequested && !_closed)
+                {
+                    _logger.Error("İlk kamera önizleme başlatma denemesi başarısız; yeniden deneniyor", firstEx);
+                    await Task.Delay(350, ct);
+                    if (ct.IsCancellationRequested || _closed) return;
+                    await _cameraView.StartCameraPreview(ct);
+                }
+
                 if (_torchRequested)
                 {
                     await CameraPreviewFrameGrabber.TrySetTorchAsync(_cameraView, true);
@@ -759,7 +782,8 @@ public class LiveCameraCapturePage : ContentPage
 
         try
         {
-            await _cameraView.CaptureImage(CancellationToken.None);
+            using var captureCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await _cameraView.CaptureImage(captureCts.Token);
         }
         catch (Exception ex)
         {
@@ -781,14 +805,26 @@ public class LiveCameraCapturePage : ContentPage
         _lifecycleCts?.Cancel();
         _cameraView.MediaCaptured -= OnMediaCaptured;
 
-        await StopCameraOnMainThreadAsync(disconnect: true);
-        _tcs.TrySetResult(result);
-
-        await MainThread.InvokeOnMainThreadAsync(async () =>
+        try
         {
-            if (Navigation.ModalStack.Count > 0)
-                await Navigation.PopModalAsync();
-        });
+            await StopCameraOnMainThreadAsync(disconnect: true);
+            _lastCameraClosedUtc = DateTime.UtcNow;
+
+            await MainThread.InvokeOnMainThreadAsync(async () =>
+            {
+                if (Navigation.ModalStack.Count > 0 && ReferenceEquals(Navigation.ModalStack[^1], this))
+                    await Navigation.PopModalAsync();
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Kamera modal kapatma uyarısı", ex);
+        }
+        finally
+        {
+            // Modal tamamen kapandıktan ve kamera serbest bırakıldıktan sonra çağıran akışı devam ettir
+            _tcs.TrySetResult(result);
+        }
     }
 
     private async void OnMediaCaptured(object? sender, MediaCapturedEventArgs e)

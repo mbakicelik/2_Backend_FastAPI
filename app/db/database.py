@@ -31,8 +31,23 @@ def create_db_engine(database_url: Optional[str] = None):
     if not SQLALCHEMY_AVAILABLE:
         raise RuntimeError("SQLAlchemy kurulu değil.")
     url = database_url or get_settings().database_url
-    connect_args = {"check_same_thread": False, "timeout": 30} if url.startswith("sqlite") else {}
-    return create_engine(url, connect_args=connect_args, future=True, pool_pre_ping=True)
+    if url.startswith("sqlite"):
+        return create_engine(
+            url,
+            connect_args={"check_same_thread": False, "timeout": 30},
+            future=True,
+            pool_pre_ping=True,
+        )
+    if url.startswith("mssql"):
+        return create_engine(
+            url,
+            future=True,
+            pool_pre_ping=True,
+            pool_size=10,
+            max_overflow=20,
+            pool_recycle=1800,
+        )
+    return create_engine(url, future=True, pool_pre_ping=True)
 
 
 engine = create_db_engine() if SQLALCHEMY_AVAILABLE else None
@@ -41,6 +56,12 @@ SessionLocal = (
     if SQLALCHEMY_AVAILABLE
     else None
 )
+
+
+def get_db_dialect() -> Optional[str]:
+    if engine is None:
+        return None
+    return str(engine.dialect.name)
 
 
 def get_db() -> Generator[Any, None, None]:

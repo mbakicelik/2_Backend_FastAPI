@@ -78,16 +78,32 @@ uvicorn backend_service:app --host 0.0.0.0 --port 8000
 - `SMARTWAREHOUSE_API_KEY`: Tanımlanırsa korumalı uçlarda `X-API-Key` başlığı zorunlu olur.
 - `CORS_ALLOWED_ORIGINS`: Virgülle ayrılmış izinli origin listesi.
 
-### 5.2. MSSQL Doğrudan Kurulum (İsteğe Bağlı)
+### 5.2. MSSQL Kurulumu ve SQLite -> MSSQL Veri Taşıma
 
-```bash
-sqlcmd -S localhost -U sa -P "<Parola>" -d SmartWarehouseDB -i database_schema.sql
-```
+1. Proje kökündeki `.env.example` dosyasını `.env` olarak kopyalayıp kendi MSSQL sunucu bilgilerinizi girin (`MSSQL_SERVER`, `MSSQL_DATABASE`, `MSSQL_TRUSTED_CONNECTION` veya `MSSQL_USERNAME` + `MSSQL_PASSWORD` ya da doğrudan `MSSQL_CONNECTION_STRING`).
+2. MSSQL'de boş bir veritabanı oluşturun (ör. `SmartWarehouseDB`, önerilen collation: `Turkish_CI_AS`).
+3. **Sıfırdan kurulum (Alembic):**
+   ```bash
+   alembic upgrade head
+   python -m tools.seed_db
+   ```
+4. **Mevcut `smart_warehouse_local.db` verilerini MSSQL'e taşıma (T-SQL View/SP/Index dahil):**
+   ```bash
+   # Önce bağlantıyı ve aktarılacak satırları test et (yazma yapmaz)
+   python -m tools.migrate_sqlite_to_mssql --dry-run
+
+   # Şemayı (database_schema.sql) uygulayıp tüm kayıtları kimlik (IDENTITY) değerleriyle taşı
+   python -m tools.migrate_sqlite_to_mssql --apply-schema-sql
+   ```
+5. Servisi başlatın ve `GET /health` yanıtında `"database_connected": true` ile `"database_dialect": "mssql"` olduğunu doğrulayın.
 
 ### 5.3. Testler ve Veritabanı Denetimi
 
 ```bash
 pytest -q
+# Aktif veritabanını (.env / MSSQL veya SQLite) denetle:
+python -m tools.check_db
+# Veya belirli bir SQLite dosyasını denetle:
 python -m tools.check_db --db smart_warehouse_local.db
 python -m tools.generate_labels
 ```

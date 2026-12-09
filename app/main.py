@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from app.core.config import get_settings
 from app.core.logging_config import configure_logging, request_id_ctx
 from app.core.metrics import metrics
-from app.db.database import SQLALCHEMY_AVAILABLE, check_db_connection
+from app.db.database import SQLALCHEMY_AVAILABLE, check_db_connection, get_db_dialect
 from app.routers import labels, vision
 
 logger = configure_logging()
@@ -23,12 +23,12 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if SQLALCHEMY_AVAILABLE:
+        if SQLALCHEMY_AVAILABLE and settings.auto_seed_on_startup:
             try:
                 from tools.seed_db import ensure_schema_and_seed
 
                 ensure_schema_and_seed()
-                logger.info("Veritabanı şeması ve başlangıç verileri hazırlandı.")
+                logger.info("Veritabanı şeması ve başlangıç verileri hazırlandı (dialect=%s).", get_db_dialect())
             except Exception:
                 logger.exception("Uygulama başlangıcında veritabanı hazırlığı başarısız oldu.")
                 raise
@@ -107,6 +107,7 @@ def create_app() -> FastAPI:
             "calibration_mode": f"ARUCO_DICT_5X5_50_{int(settings.aruco_marker_size_mm)}MM",
             "marker_size_mm": settings.aruco_marker_size_mm,
             "database_connected": db_ok,
+            "database_dialect": get_db_dialect(),
             "ai_segmentation": "MobileSAM-ONNX" if sam_ok else "OpenCV-Classical",
             "ai_depth": "DepthAnythingV2-Small" if depth_ok else "disabled",
         }

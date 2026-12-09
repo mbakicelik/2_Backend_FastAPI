@@ -12,6 +12,7 @@ public class BoxTypeManagementPage : ContentPage, ITabActivatable
     private readonly IWarehouseApiService _apiService;
     private readonly IFileLoggerService _logger;
     private static readonly TurkishDecimalConverter DecimalConv = new();
+    private bool _isMeasuring;
 
     public BoxTypeManagementPage(BoxTypeManagementViewModel viewModel, IWarehouseApiService apiService, IFileLoggerService logger)
     {
@@ -100,6 +101,8 @@ public class BoxTypeManagementPage : ContentPage, ITabActivatable
 
     private async System.Threading.Tasks.Task MeasureBoxInAppAsync()
     {
+        if (_isMeasuring) return;
+        _isMeasuring = true;
         try
         {
             var (granted, permError) = await CameraMediaHelper.EnsureCameraPermissionAsync(_logger);
@@ -110,6 +113,7 @@ public class BoxTypeManagementPage : ContentPage, ITabActivatable
                 return;
             }
 
+            _vm.StatusMessage = "1/2 — Koli üst görseli için kamera açılıyor...";
             var topModal = new LiveCameraCapturePage(CameraCaptureStage.TopDownView, _apiService, _logger);
             await AppModalNav.PushModalAsync(topModal);
             var top = await topModal.WaitForResultAsync();
@@ -117,7 +121,14 @@ public class BoxTypeManagementPage : ContentPage, ITabActivatable
                 top = await CameraMediaHelper.CaptureFromCameraAsync("Koli Üst Görsel", _logger);
             if (top == null || !top.IsSuccess) return;
 
-            var sideModal = new LiveCameraCapturePage(CameraCaptureStage.SideProfileView, _apiService, _logger);
+            // Android CameraX'in ilk oturumu tamamen serbest bırakması ve modal geçişinin bitmesi için kısa bekleme
+            _vm.StatusMessage = "1. Üst görsel alındı — 2/2 Yan profil kamerası hazırlanıyor...";
+            await System.Threading.Tasks.Task.Delay(450);
+
+            double? exp1 = top.EstimatedPrimaryCm is >= 1.5 ? top.EstimatedPrimaryCm : null;
+            double? exp2 = top.EstimatedSecondaryCm is >= 1.5 ? top.EstimatedSecondaryCm : null;
+
+            var sideModal = new LiveCameraCapturePage(CameraCaptureStage.SideProfileView, _apiService, _logger, exp1, exp2);
             await AppModalNav.PushModalAsync(sideModal);
             var side = await sideModal.WaitForResultAsync();
             if (side != null && side.RequestSystemCameraFallback)
@@ -130,6 +141,10 @@ public class BoxTypeManagementPage : ContentPage, ITabActivatable
         {
             _logger.Error("Uygulama içi koli ölçüm hatası", ex);
             _vm.StatusMessage = $"Ölçüm tamamlanamadı: {ex.Message}";
+        }
+        finally
+        {
+            _isMeasuring = false;
         }
     }
 
@@ -149,6 +164,7 @@ public class BoxTypeManagementPage : ContentPage, ITabActivatable
     protected override async void OnAppearing()
     {
         base.OnAppearing();
+        if (_isMeasuring) return;
         await OnTabActivatedAsync();
     }
 }

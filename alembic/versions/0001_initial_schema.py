@@ -97,7 +97,7 @@ def upgrade() -> None:
         sa.Column("EntityType", sa.String(50), nullable=False),
         sa.Column("EntityKey", sa.String(100), nullable=False),
         sa.Column("Action", sa.String(50), nullable=False),
-        sa.Column("DetailsJson", sa.Text(), nullable=True),
+        sa.Column("DetailsJson", sa.Text().with_variant(sa.Unicode(None), "mssql"), nullable=True),
         sa.Column("CreatedAt", sa.DateTime(timezone=True), nullable=False),
     )
     op.create_index("ix_AuditLogs_Entity", "AuditLogs", ["EntityType", "EntityKey"])

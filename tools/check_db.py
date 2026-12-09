@@ -1,7 +1,10 @@
 """
-Veritabanı Tutarlılık Denetim Betiği (P1-1).
+Veritabanı Tutarlılık Denetim Betiği (P1-1, MSSQL & SQLite uyumlu).
+
 Kullanım:
-    python -m tools.check_db [--db smart_warehouse_local.db] [--fix]
+    python -m tools.check_db                         # .env / MSSQL_CONNECTION_STRING veya varsayılan DB
+    python -m tools.check_db --db smart_warehouse_local.db [--fix]
+    python -m tools.check_db --url "mssql+pyodbc://..." [--fix]
 
 Denetimler:
 1. Boxes.CurrentVolumeUsed / CurrentWeight ile BoxItems toplamları arasındaki sapmaları
@@ -16,8 +19,9 @@ import argparse
 import sqlite3
 import sys
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
+from app.core.config import get_settings
 from app.services.barcode_service import BarcodeAndQRService
 
 
@@ -86,13 +90,13 @@ def check_sqlite_db(db_path: str, fix: bool = False) -> Dict[str, Any]:
     ).fetchall()
     name_counts: Dict[str, List[str]] = {}
     for p in products:
-        w, l, h = float(p["Width"]), float(p["Length"]), float(p["Height"])
-        if min(w, l, h) < 1.0 or max(w, l, h) > 300.0:
+        w, length, h = float(p["Width"]), float(p["Length"]), float(p["Height"])
+        if min(w, length, h) < 1.0 or max(w, length, h) > 300.0:
             report["invalid_dimension_products"].append(
                 {
                     "product_code": p["ProductCode"],
                     "product_name": p["ProductName"],
-                    "dims_cm": (w, l, h),
+                    "dims_cm": (w, length, h),
                 }
             )
         if not BarcodeAndQRService.validate_ean13(str(p["EAN13"])):
@@ -111,14 +115,114 @@ def check_sqlite_db(db_path: str, fix: bool = False) -> Dict[str, Any]:
     return report
 
 
+def check_sqlalchemy_db(database_url: Optional[str] = None, fix: bool = False) -> Dict[str, Any]:
+    """MSSQL, SQLite veya diğer SQLAlchemy veritabanları için tutarlılık denetimi."""
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.database import create_db_engine
+    from app.db.models import BoxItemModel, BoxModel, ProductModel
+
+    url = database_url or get_settings().database_url
+    eng = create_db_engine(url)
+    session_factory = sessionmaker(bind=eng, autoflush=False, autocommit=False, future=True)
+
+    safe_label = eng.url.render_as_string(hide_password=True)
+    report: Dict[str, Any] = {
+        "db_path": safe_label,
+        "dialect": eng.dialect.name,
+        "box_mismatches": [],
+        "invalid_dimension_products": [],
+        "invalid_ean_products": [],
+        "duplicate_product_names": [],
+        "fixed_boxes": 0,
+    }
+
+    try:
+        with session_factory() as db:
+            # 1. Koli hacim/ağırlık tutarlılığı
+            boxes = db.execute(select(BoxModel)).scalars().all()
+            for b in boxes:
+                row: Any = db.execute(
+                    select(
+                        func.coalesce(func.sum(ProductModel.Volume * BoxItemModel.Quantity), 0).label("calc_vol"),
+                        func.coalesce(
+                            func.sum(func.coalesce(ProductModel.Weight, 0) * BoxItemModel.Quantity), 0
+                        ).label("calc_wt"),
+                        func.coalesce(func.sum(BoxItemModel.Quantity), 0).label("total_qty"),
+                    )
+                    .select_from(BoxItemModel)
+                    .join(ProductModel, ProductModel.ProductID == BoxItemModel.ProductID)
+                    .where(BoxItemModel.BoxID == b.BoxID)
+                ).one()
+
+                stored_vol = _q2(Decimal(str(b.CurrentVolumeUsed)))
+                stored_wt = _q2(Decimal(str(b.CurrentWeight)))
+                calc_vol = _q2(Decimal(str(row.calc_vol)))
+                calc_wt = _q2(Decimal(str(row.calc_wt)))
+
+                if abs(stored_vol - calc_vol) > Decimal("0.01") or abs(stored_wt - calc_wt) > Decimal("0.01"):
+                    report["box_mismatches"].append(
+                        {
+                            "box_qr_code": b.BoxQRCode,
+                            "stored_volume": float(stored_vol),
+                            "calculated_volume": float(calc_vol),
+                            "stored_weight": float(stored_wt),
+                            "calculated_weight": float(calc_wt),
+                            "item_count": int(row.total_qty),
+                        }
+                    )
+                    if fix:
+                        b.CurrentVolumeUsed = calc_vol  # type: ignore[assignment]
+                        b.CurrentWeight = calc_wt  # type: ignore[assignment]
+                        report["fixed_boxes"] += 1
+
+            # 2. Ürün boyut ve EAN-13 kontrolleri
+            products = db.execute(select(ProductModel)).scalars().all()
+            name_counts: Dict[str, List[str]] = {}
+            for p in products:
+                w, length, h = float(p.Width), float(p.Length), float(p.Height)
+                if min(w, length, h) < 1.0 or max(w, length, h) > 300.0:
+                    report["invalid_dimension_products"].append(
+                        {
+                            "product_code": p.ProductCode,
+                            "product_name": p.ProductName,
+                            "dims_cm": (w, length, h),
+                        }
+                    )
+                if not BarcodeAndQRService.validate_ean13(str(p.EAN13)):
+                    report["invalid_ean_products"].append(
+                        {"product_code": p.ProductCode, "ean13": p.EAN13}
+                    )
+                name_counts.setdefault(str(p.ProductName), []).append(str(p.ProductCode))
+
+            for pname, codes in name_counts.items():
+                if len(codes) > 1:
+                    report["duplicate_product_names"].append({"product_name": pname, "product_codes": codes})
+
+            if fix:
+                db.commit()
+    finally:
+        eng.dispose()
+
+    return report
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Akıllı Depo Veritabanı Tutarlılık Kontrolü")
-    parser.add_argument("--db", default="smart_warehouse_local.db", help="SQLite veritabanı yolu")
+    parser = argparse.ArgumentParser(description="Akıllı Depo Veritabanı Tutarlılık Kontrolü (MSSQL / SQLite)")
+    parser.add_argument("--db", default=None, help="Doğrudan SQLite veritabanı yolu (belirtilmezse aktif URL kullanılır)")
+    parser.add_argument("--url", default=None, help="SQLAlchemy veritabanı URL'si (örn. mssql+pyodbc://...)")
     parser.add_argument("--fix", action="store_true", help="Koli hacim/ağırlık bakiyelerini BoxItems toplamına eşitle")
     args = parser.parse_args()
 
-    rep = check_sqlite_db(args.db, fix=args.fix)
+    if args.db:
+        rep = check_sqlite_db(args.db, fix=args.fix)
+    else:
+        rep = check_sqlalchemy_db(args.url, fix=args.fix)
+
     print(f"=== DB TUTARLILIK RAPORU: {rep['db_path']} ===")
+    if "dialect" in rep:
+        print(f"Veritabanı motoru (dialect)     : {rep['dialect']}")
     print(f"Koli bakiye sapması sayısı      : {len(rep['box_mismatches'])}")
     for m in rep["box_mismatches"]:
         print(

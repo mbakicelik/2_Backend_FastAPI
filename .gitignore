@@ -7,6 +7,10 @@ venv/
 .mypy_cache/
 .ruff_cache/
 
+# Ortam değişkenleri (kimlik bilgilerini depoya eklemeyin)
+.env
+.env.local
+
 # Veritabanı ve üretilen geçici çıktılar (P1-1)
 *.db
 *.db-journal

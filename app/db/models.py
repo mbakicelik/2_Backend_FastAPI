@@ -17,7 +17,6 @@ import datetime
 from decimal import Decimal
 
 from app.db.database import Base, SQLALCHEMY_AVAILABLE
-from app.core.config import get_settings
 
 
 def utcnow() -> datetime.datetime:
@@ -38,11 +37,12 @@ if SQLALCHEMY_AVAILABLE:
         String,
         Text,
         Unicode,
+        UniqueConstraint,
     )
     from sqlalchemy.orm import relationship
 
-    _IS_SQLITE = get_settings().database_url.startswith("sqlite")
-    _BIG_ID = Integer if _IS_SQLITE else BigInteger
+    _BIG_ID = BigInteger().with_variant(Integer(), "sqlite")
+    _UNICODE_TEXT = Text().with_variant(Unicode(None), "mssql")
 
     class ProductModel(Base):
         __tablename__ = "Products"
@@ -109,10 +109,11 @@ if SQLALCHEMY_AVAILABLE:
         __tablename__ = "BoxItems"
         __table_args__ = (
             CheckConstraint("Quantity > 0", name="ck_boxitems_positive_qty"),
+            UniqueConstraint("BoxID", "ProductID", name="uq_boxitems_box_product"),
         )
 
         BoxItemID = Column(_BIG_ID, primary_key=True, autoincrement=True)
-        BoxID = Column(Integer, ForeignKey("Boxes.BoxID"), nullable=False, index=True)
+        BoxID = Column(Integer, ForeignKey("Boxes.BoxID", ondelete="CASCADE"), nullable=False, index=True)
         ProductID = Column(Integer, ForeignKey("Products.ProductID"), nullable=False, index=True)
         Quantity = Column(Integer, nullable=False)
         AddedAt = Column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -124,7 +125,7 @@ if SQLALCHEMY_AVAILABLE:
         __tablename__ = "BoxPlacements"
 
         PlacementID = Column(Integer, primary_key=True, autoincrement=True)
-        BoxID = Column(Integer, ForeignKey("Boxes.BoxID"), nullable=False, index=True)
+        BoxID = Column(Integer, ForeignKey("Boxes.BoxID", ondelete="CASCADE"), nullable=False, index=True)
         ProductID = Column(Integer, ForeignKey("Products.ProductID"), nullable=False, index=True)
         X = Column(Numeric(10, 2), nullable=False)
         Y = Column(Numeric(10, 2), nullable=False)
@@ -142,5 +143,5 @@ if SQLALCHEMY_AVAILABLE:
         EntityType = Column(String(50), nullable=False, index=True)
         EntityKey = Column(String(100), nullable=False, index=True)
         Action = Column(String(50), nullable=False)
-        DetailsJson = Column(Text, nullable=True)
+        DetailsJson = Column(_UNICODE_TEXT, nullable=True)
         CreatedAt = Column(DateTime(timezone=True), default=utcnow, nullable=False)
