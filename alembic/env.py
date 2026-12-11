@@ -1,4 +1,4 @@
-"""Alembic migration ortamı (MSSQL ve SQLite uyumlu, %-escape güvenli)."""
+"""Alembic migration ortamı (yalnızca MSSQL, %-escape güvenli)."""
 from __future__ import annotations
 
 from logging.config import fileConfig

@@ -40,11 +40,26 @@ def create_app() -> FastAPI:
             depth_ready = DepthAnythingEstimator.get_instance().is_available()
             logger.info(
                 "Segmentasyon motoru: %s | Derinlik motoru: %s",
-                "MobileSAM-ONNX (lokal)" if sam_ready else "OpenCV-Classical",
-                "DepthAnythingV2-Small (lokal)" if depth_ready else "disabled",
+                "MobileSAM-ONNX (lokal)" if sam_ready else "EKSIK",
+                "DepthAnythingV2-Small (lokal)" if depth_ready else "EKSIK",
             )
+            if settings.require_ai_models and not (sam_ready and depth_ready):
+                missing = []
+                if not sam_ready:
+                    missing.append("MobileSAM-ONNX (mobile_sam.encoder.onnx + mobile_sam.decoder.onnx)")
+                if not depth_ready:
+                    missing.append("DepthAnythingV2-Small (depth_anything_v2_small.onnx)")
+                raise RuntimeError(
+                    "Zorunlu yapay zeka modelleri eksik veya yüklenemedi: "
+                    + ", ".join(missing)
+                    + ". İndirmek için `python -m tools.download_mobilesam` çalıştırın."
+                )
+        except RuntimeError:
+            raise
         except Exception as exc:
-            logger.warning("AI model başlangıç kontrolü uyarısı: %s", exc)
+            logger.exception("AI model başlangıç kontrolü başarısız: %s", exc)
+            if settings.require_ai_models:
+                raise
         yield
 
     fastapi_kwargs = {
@@ -98,18 +113,20 @@ def create_app() -> FastAPI:
         from app.services.depth_service import DepthAnythingEstimator
         from app.services.mobilesam_service import MobileSamSegmenter
 
-        db_ok = check_db_connection() if SQLALCHEMY_AVAILABLE else None
-        status_label = "ok" if (db_ok is True or db_ok is None) else "degraded"
+        db_ok = check_db_connection() if SQLALCHEMY_AVAILABLE else False
         sam_ok = MobileSamSegmenter.get_instance().is_available()
         depth_ok = DepthAnythingEstimator.get_instance().is_available()
+        ai_models_ready = sam_ok and depth_ok
+        status_label = "ok" if (db_ok is True and ai_models_ready) else "degraded"
         return {
             "status": status_label,
             "calibration_mode": f"ARUCO_DICT_5X5_50_{int(settings.aruco_marker_size_mm)}MM",
             "marker_size_mm": settings.aruco_marker_size_mm,
             "database_connected": db_ok,
             "database_dialect": get_db_dialect(),
-            "ai_segmentation": "MobileSAM-ONNX" if sam_ok else "OpenCV-Classical",
-            "ai_depth": "DepthAnythingV2-Small" if depth_ok else "disabled",
+            "ai_models_ready": ai_models_ready,
+            "ai_segmentation": "MobileSAM-ONNX" if sam_ok else "missing",
+            "ai_depth": "DepthAnythingV2-Small" if depth_ok else "missing",
         }
 
     @application.get("/metrics", tags=["System"], response_class=PlainTextResponse)

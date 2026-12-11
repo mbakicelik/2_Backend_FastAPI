@@ -3,7 +3,11 @@ using Android.Runtime;
 
 namespace SmartWarehouse.Client;
 
-[Application]
+#if DEBUG
+[Application(NetworkSecurityConfig = "@xml/network_security_config_debug")]
+#else
+[Application(NetworkSecurityConfig = "@xml/network_security_config")]
+#endif
 public class MainApplication : MauiApplication
 {
 	public MainApplication(IntPtr handle, JniHandleOwnership ownership)

@@ -26,8 +26,12 @@ class TestVisionLabelsAndSystemApi(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertIn("X-Request-ID", r.headers)
         body = r.json()
-        self.assertIn(body["status"], ("ok", "degraded"))
+        self.assertEqual(body["status"], "ok")
         self.assertEqual(body["marker_size_mm"], 50.0)
+        self.assertEqual(body["database_dialect"], "mssql")
+        self.assertTrue(body["ai_models_ready"])
+        self.assertEqual(body["ai_segmentation"], "MobileSAM-ONNX")
+        self.assertEqual(body["ai_depth"], "DepthAnythingV2-Small")
 
         m = self.client.get("/metrics")
         self.assertEqual(m.status_code, 200)

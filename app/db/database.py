@@ -1,11 +1,10 @@
-"""Veritabanı bağlantısı, SQLAlchemy 2.0 oturumu ve satır kilitleme yardımcıları."""
+"""MSSQL veritabanı bağlantısı ve SQLAlchemy 2.0 oturum yönetimi (yalnızca MSSQL)."""
 from __future__ import annotations
 
 import logging
-import threading
 from typing import Any, Generator, Optional
 
-from app.core.config import get_settings
+from app.core.config import get_settings, validate_mssql_url
 
 logger = logging.getLogger("smart_warehouse_backend.db")
 
@@ -23,31 +22,18 @@ class Base(DeclarativeBase if SQLALCHEMY_AVAILABLE else object):  # type: ignore
     pass
 
 
-# SQLite tek-yazıcı yarış durumlarını süreç içinde serialize etmek için kilit
-_SQLITE_WRITE_LOCK = threading.Lock()
-
-
 def create_db_engine(database_url: Optional[str] = None):
     if not SQLALCHEMY_AVAILABLE:
         raise RuntimeError("SQLAlchemy kurulu değil.")
-    url = database_url or get_settings().database_url
-    if url.startswith("sqlite"):
-        return create_engine(
-            url,
-            connect_args={"check_same_thread": False, "timeout": 30},
-            future=True,
-            pool_pre_ping=True,
-        )
-    if url.startswith("mssql"):
-        return create_engine(
-            url,
-            future=True,
-            pool_pre_ping=True,
-            pool_size=10,
-            max_overflow=20,
-            pool_recycle=1800,
-        )
-    return create_engine(url, future=True, pool_pre_ping=True)
+    url = validate_mssql_url(database_url or get_settings().database_url)
+    return create_engine(
+        url,
+        future=True,
+        pool_pre_ping=True,
+        pool_size=10,
+        max_overflow=20,
+        pool_recycle=1800,
+    )
 
 
 engine = create_db_engine() if SQLALCHEMY_AVAILABLE else None
@@ -75,7 +61,7 @@ def get_db() -> Generator[Any, None, None]:
 
 
 def check_db_connection() -> bool:
-    """GET /health için gerçek veritabanı bağlantı testi (P2-9)."""
+    """GET /health için gerçek MSSQL veritabanı bağlantı testi (P2-9)."""
     if engine is None:
         return False
     try:
@@ -83,9 +69,5 @@ def check_db_connection() -> bool:
             conn.execute(text("SELECT 1"))
         return True
     except Exception as exc:
-        logger.error("Veritabanı sağlık kontrolü başarısız: %s", exc)
+        logger.error("MSSQL veritabanı sağlık kontrolü başarısız: %s", exc)
         return False
-
-
-def get_sqlite_write_lock() -> threading.Lock:
-    return _SQLITE_WRITE_LOCK

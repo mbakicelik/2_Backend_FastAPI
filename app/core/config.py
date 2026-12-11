@@ -59,10 +59,10 @@ def _parse_origins(raw: str) -> List[str]:
     return [o.strip() for o in raw.split(",") if o.strip()]
 
 
-def build_mssql_url_from_env() -> Optional[str]:
+def build_mssql_url_from_env(*, use_defaults: bool = False) -> Optional[str]:
     """Yapısal MSSQL_* ortam değişkenlerinden güvenli SQLAlchemy+pyodbc URL'si üretir."""
-    server = os.getenv("MSSQL_SERVER", "").strip()
-    database = os.getenv("MSSQL_DATABASE", "").strip()
+    server = os.getenv("MSSQL_SERVER", "localhost" if use_defaults else "").strip()
+    database = os.getenv("MSSQL_DATABASE", "SmartWarehouseDB" if use_defaults else "").strip()
     if not server or not database:
         return None
 
@@ -93,16 +93,26 @@ def build_mssql_url_from_env() -> Optional[str]:
     return f"mssql+pyodbc://{auth_part}{host_part}/{db_part}?{query_str}"
 
 
+def validate_mssql_url(url: str) -> str:
+    """Bağlantı dizesinin yalnızca Microsoft SQL Server (MSSQL) olduğunu doğrular."""
+    cleaned = url.strip()
+    if not cleaned.lower().startswith("mssql"):
+        raise ValueError(
+            "Bu proje yalnızca Microsoft SQL Server (MSSQL) veritabanını destekler; "
+            f"geçersiz veya desteklenmeyen bağlantı dizesi reddedildi: {cleaned.split('://', 1)[0]}"
+        )
+    return cleaned
+
+
 def resolve_database_url() -> str:
-    """Öncelik sırası: MSSQL_CONNECTION_STRING -> MSSQL_SERVER+MSSQL_DATABASE -> yerel SQLite."""
+    """Öncelik sırası: MSSQL_CONNECTION_STRING -> MSSQL_SERVER+MSSQL_DATABASE -> yerel MSSQL varsayılanı."""
     load_dotenv_if_present()
     direct = os.getenv("MSSQL_CONNECTION_STRING", "").strip()
     if direct:
-        return direct
-    structured = build_mssql_url_from_env()
-    if structured:
-        return structured
-    return "sqlite:///./smart_warehouse_local.db"
+        return validate_mssql_url(direct)
+    structured = build_mssql_url_from_env(use_defaults=True)
+    assert structured is not None
+    return validate_mssql_url(structured)
 
 
 @dataclass(frozen=True)
@@ -110,6 +120,9 @@ class Settings:
     database_url: str = field(default_factory=resolve_database_url)
     auto_seed_on_startup: bool = field(
         default_factory=lambda: _parse_bool(os.getenv("AUTO_SEED_ON_STARTUP", "true"), True)
+    )
+    require_ai_models: bool = field(
+        default_factory=lambda: _parse_bool(os.getenv("REQUIRE_AI_MODELS", "true"), True)
     )
     aruco_marker_size_mm: float = field(
         default_factory=lambda: float(os.getenv("ARUCO_MARKER_SIZE_MM", "50.0"))

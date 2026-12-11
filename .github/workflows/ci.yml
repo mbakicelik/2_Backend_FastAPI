@@ -1,13 +1,27 @@
-name: Backend CI (Python 3.10-3.12 x OpenCV 4/5)
+name: Backend CI (MSSQL + AI Models + Python 3.10-3.12 x OpenCV 4/5)
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, mainV2, master]
   pull_request:
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: "StrongTestPassword123!"
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P StrongTestPassword123! -C -Q 'SELECT 1'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+
     strategy:
       fail-fast: false
       matrix:
@@ -19,8 +33,27 @@ jobs:
           - python-version: "3.10"
             opencv-spec: "opencv-python-headless>=5.0,<6"
 
+    env:
+      MSSQL_SERVER: localhost
+      MSSQL_PORT: "1433"
+      MSSQL_DATABASE: SmartWarehouseDB
+      MSSQL_TRUSTED_CONNECTION: "false"
+      MSSQL_USERNAME: sa
+      MSSQL_PASSWORD: "StrongTestPassword123!"
+      MSSQL_DRIVER: "ODBC Driver 18 for SQL Server"
+      MSSQL_ENCRYPT: "yes"
+      MSSQL_TRUST_SERVER_CERTIFICATE: "yes"
+      REQUIRE_AI_MODELS: "true"
+
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Microsoft ODBC Driver 18 for SQL Server
+        run: |
+          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg
+          curl -fsSL https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/prod.list | sudo tee /etc/apt/sources.list.d/mssql-release.list
+          sudo apt-get update
+          sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18 unixodbc-dev
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -32,6 +65,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install --force-reinstall "${{ matrix.opencv-spec }}"
+
+      - name: Download required AI ONNX models
+        run: python -m tools.download_mobilesam
+
+      - name: Initialize MSSQL database and seed
+        run: python -m tools.seed_db
 
       - name: Lint (ruff)
         run: ruff check app tools tests

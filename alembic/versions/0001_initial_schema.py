@@ -67,7 +67,7 @@ def upgrade() -> None:
 
     op.create_table(
         "BoxItems",
-        sa.Column("BoxItemID", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), primary_key=True, autoincrement=True),
+        sa.Column("BoxItemID", sa.BigInteger(), primary_key=True, autoincrement=True),
         sa.Column("BoxID", sa.Integer(), sa.ForeignKey("Boxes.BoxID"), nullable=False),
         sa.Column("ProductID", sa.Integer(), sa.ForeignKey("Products.ProductID"), nullable=False),
         sa.Column("Quantity", sa.Integer(), nullable=False),
@@ -93,11 +93,11 @@ def upgrade() -> None:
 
     op.create_table(
         "AuditLogs",
-        sa.Column("AuditID", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), primary_key=True, autoincrement=True),
+        sa.Column("AuditID", sa.BigInteger(), primary_key=True, autoincrement=True),
         sa.Column("EntityType", sa.String(50), nullable=False),
         sa.Column("EntityKey", sa.String(100), nullable=False),
         sa.Column("Action", sa.String(50), nullable=False),
-        sa.Column("DetailsJson", sa.Text().with_variant(sa.Unicode(None), "mssql"), nullable=True),
+        sa.Column("DetailsJson", sa.Unicode(None), nullable=True),
         sa.Column("CreatedAt", sa.DateTime(timezone=True), nullable=False),
     )
     op.create_index("ix_AuditLogs_Entity", "AuditLogs", ["EntityType", "EntityKey"])

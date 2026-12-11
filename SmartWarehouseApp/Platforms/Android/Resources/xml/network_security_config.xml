@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- P0-5: Genel usesCleartextTraffic=true yerine yalnızca yerel geliştirme adreslerine HTTP izni -->
+<!-- RELEASE derlemeleri: Üretimde yalnızca HTTPS zorunludur -->
 <network-security-config>
 	<base-config cleartextTrafficPermitted="false">
 		<trust-anchors>
@@ -10,8 +10,5 @@
 		<domain includeSubdomains="false">10.0.2.2</domain>
 		<domain includeSubdomains="false">127.0.0.1</domain>
 		<domain includeSubdomains="false">localhost</domain>
-		<!-- Yerel Wi-Fi geliştirme sunucusu için kendi LAN IP'nizi buraya ekleyin (Release'de HTTPS kullanın) -->
-		<domain includeSubdomains="false">192.168.1.50</domain>
-		<domain includeSubdomains="false">10.110.149.77</domain>
 	</domain-config>
 </network-security-config>

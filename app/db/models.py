@@ -1,5 +1,5 @@
 """
-SQLAlchemy 2.0 ORM Modelleri (MSSQL / SQLite uyumlu).
+SQLAlchemy 2.0 ORM Modelleri (Yalnızca Microsoft SQL Server / MSSQL).
 
 P1-1 Kararı (BoxPlacements):
 - `BoxPlacements` tablosu ORM'e resmi olarak dahil edilmiştir; koliye ürün eklendiğinde
@@ -35,14 +35,13 @@ if SQLALCHEMY_AVAILABLE:
         Numeric,
         SmallInteger,
         String,
-        Text,
         Unicode,
         UniqueConstraint,
     )
     from sqlalchemy.orm import relationship
 
-    _BIG_ID = BigInteger().with_variant(Integer(), "sqlite")
-    _UNICODE_TEXT = Text().with_variant(Unicode(None), "mssql")
+    _BIG_ID = BigInteger()
+    _UNICODE_TEXT = Unicode(None)
 
     class ProductModel(Base):
         __tablename__ = "Products"

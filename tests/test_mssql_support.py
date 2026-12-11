@@ -1,7 +1,8 @@
-"""MSSQL yapılandırma, DDL derleme, denetim ve veri taşıma birim testleri."""
+"""MSSQL yapılandırma, zorunlu MSSQL doğrulaması, DDL derleme ve T-SQL şema birim testleri."""
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,11 +12,20 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import mssql
 from sqlalchemy.schema import CreateTable
 
-from app.core.config import build_mssql_url_from_env, load_dotenv_if_present
+from app.core.config import (
+    build_mssql_url_from_env,
+    load_dotenv_if_present,
+    resolve_database_url,
+    validate_mssql_url,
+)
+from app.db.database import create_db_engine
 from app.db.models import AuditLogModel, BoxItemModel, BoxModel, BoxPlacementModel, BoxTypeModel, ProductModel
-from tools.check_db import check_sqlalchemy_db
-from tools.migrate_sqlite_to_mssql import _SCHEMA_SQL_PATH, _split_tsql_batches, migrate_sqlite_to_target
-from tools.seed_db import create_clean_sqlite_db
+
+_SCHEMA_SQL_PATH = Path(__file__).resolve().parents[1] / "database_schema.sql"
+
+
+def _split_tsql_batches(sql_text: str) -> list[str]:
+    return [b.strip() for b in re.split(r"^\s*GO\s*$", sql_text, flags=re.IGNORECASE | re.MULTILINE) if b.strip()]
 
 
 class TestMssqlConfigurationAndSchema(unittest.TestCase):
@@ -53,6 +63,26 @@ class TestMssqlConfigurationAndSchema(unittest.TestCase):
         assert url is not None
         self.assertIn(r"mssql+pyodbc://localhost\SQLEXPRESS/SmartWarehouseDB?", url)
         self.assertIn("Trusted_Connection=yes", url)
+
+    def test_non_mssql_database_urls_are_strictly_rejected(self):
+        for bad_url in (
+            "sqlite:///./local.db",
+            "sqlite:///:memory:",
+            "postgresql://user:pass@localhost/db",
+            "mysql://user:pass@localhost/db",
+        ):
+            with self.assertRaises(ValueError):
+                validate_mssql_url(bad_url)
+            with self.assertRaises(ValueError):
+                create_db_engine(bad_url)
+
+        with mock.patch.dict(os.environ, {"SKIP_DOTENV": "1", "MSSQL_CONNECTION_STRING": "sqlite:///./bad.db"}, clear=True):
+            with self.assertRaises(ValueError):
+                resolve_database_url()
+
+        with mock.patch.dict(os.environ, {"SKIP_DOTENV": "1"}, clear=True):
+            default_url = resolve_database_url()
+            self.assertTrue(default_url.startswith("mssql+pyodbc://"))
 
     def test_dotenv_loader_does_not_override_existing_env(self):
         with tempfile.TemporaryDirectory() as td:
@@ -96,37 +126,6 @@ class TestMssqlConfigurationAndSchema(unittest.TestCase):
         self.assertTrue(any("dbo.Products" in b for b in batches))
         self.assertTrue(any("dbo.vw_BoxOccupancyDetails" in b for b in batches))
         self.assertTrue(any("dbo.sp_AddProductToBox" in b for b in batches))
-
-    def test_migrate_and_check_sqlalchemy_db_roundtrip(self):
-        with tempfile.TemporaryDirectory() as td:
-            src_db = os.path.join(td, "source.db")
-            tgt_db = os.path.join(td, "target.db")
-            create_clean_sqlite_db(src_db)
-            tgt_url = f"sqlite:///{tgt_db.replace(os.sep, '/')}"
-
-            # 1) Dry-run hedefe yazmamalı
-            dry = migrate_sqlite_to_target(src_db, tgt_url, dry_run=True, allow_non_mssql=True)
-            self.assertTrue(dry["dry_run"])
-            self.assertEqual(dry["source_counts"]["BoxTypes"], 3)
-            self.assertEqual(dry["source_counts"]["Products"], 3)
-
-            # 2) Gerçek aktarım
-            rep = migrate_sqlite_to_target(src_db, tgt_url, allow_non_mssql=True)
-            self.assertEqual(rep["source_counts"], rep["target_counts"])
-            self.assertEqual(rep["consistency_check"]["box_mismatches"], [])
-
-            # 3) Hedef doluyken --truncate-target olmadan reddetmeli
-            with self.assertRaises(RuntimeError):
-                migrate_sqlite_to_target(src_db, tgt_url, allow_non_mssql=True)
-
-            # 4) --truncate-target ile temiz yeniden aktarım
-            rep2 = migrate_sqlite_to_target(src_db, tgt_url, truncate_target=True, allow_non_mssql=True)
-            self.assertEqual(rep2["source_counts"], rep2["target_counts"])
-
-            # 5) SQLAlchemy denetimi doğrudan çalışmalı
-            chk = check_sqlalchemy_db(tgt_url, fix=False)
-            self.assertEqual(chk["box_mismatches"], [])
-            self.assertEqual(chk["invalid_ean_products"], [])
 
 
 if __name__ == "__main__":
