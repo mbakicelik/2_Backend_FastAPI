@@ -2,7 +2,7 @@ name: Backend CI (MSSQL + AI Models + Python 3.10-3.12 x OpenCV 4/5)
 
 on:
   push:
-    branches: [main, mainV2, master]
+    branches: [main]
   pull_request:
 
 jobs:

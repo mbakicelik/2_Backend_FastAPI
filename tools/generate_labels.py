@@ -191,14 +191,17 @@ def generate_aruco_docx(
 
 def main() -> None:
     base = Path(__file__).resolve().parent.parent
+    aruco_dir = base / "assets" / "aruco"
+    aruco_dir.mkdir(parents=True, exist_ok=True)
+
     png_bytes, meta = BarcodeAndQRService.generate_printable_aruco_png(0, 50.0, 10.0, 300)
-    (base / "aruco_marker_5x5cm.png").write_bytes(png_bytes)
+    (aruco_dir / "aruco_marker_5x5cm.png").write_bytes(png_bytes)
 
     pdf_bytes = BarcodeAndQRService.generate_printable_aruco_pdf(0, 50.0, 10.0, 300)
-    (base / "aruco_marker_50mm.pdf").write_bytes(pdf_bytes)
+    (aruco_dir / "aruco_marker_50mm.pdf").write_bytes(pdf_bytes)
 
-    docx_meta = generate_aruco_docx(str(base / "aruco.docx"), 0, 50.0, 10.0, 300)
-    print(f"[OK] aruco.docx, aruco_marker_50mm.pdf ve aruco_marker_5x5cm.png üretildi: {docx_meta}")
+    docx_meta = generate_aruco_docx(str(aruco_dir / "aruco.docx"), 0, 50.0, 10.0, 300)
+    print(f"[OK] {aruco_dir} içine aruco.docx, aruco_marker_50mm.pdf ve aruco_marker_5x5cm.png üretildi: {docx_meta}")
 
     out_dir = base / "uretilen_kodlar"
     out_dir.mkdir(exist_ok=True)

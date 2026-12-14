@@ -21,7 +21,7 @@ from app.core.config import (
 from app.db.database import create_db_engine
 from app.db.models import AuditLogModel, BoxItemModel, BoxModel, BoxPlacementModel, BoxTypeModel, ProductModel
 
-_SCHEMA_SQL_PATH = Path(__file__).resolve().parents[1] / "database_schema.sql"
+_SCHEMA_SQL_PATH = Path(__file__).resolve().parents[1] / "database" / "database_schema.sql"
 
 
 def _split_tsql_batches(sql_text: str) -> list[str]:

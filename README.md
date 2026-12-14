@@ -2,7 +2,7 @@
 
 Çift açılı (üst + yan) kamera görüntülerinden **5×5 cm ArUco referans kartı** ve çevrimdışı yapay zeka modelleri (**MobileSAM-ONNX** + **Depth Anything V2 Small**) kullanarak ürün boyut/hacim ölçümü yapan, **3D Bin Packing** ile koli yerleşimi öneren, barkod/QR etiket üreten ve tüm verilerini **Microsoft SQL Server (MSSQL)** üzerinde yöneten depo otomasyon sistemidir.
 
-> **Önemli Mimari Notlar (`mainV2`):**
+> **Önemli Mimari Notlar:**
 > - **Veritabanı:** Sistem **yalnızca Microsoft SQL Server (MSSQL)** ile çalışır (SQLite veya başka veritabanı desteklenmez).
 > - **Yapay Zeka Modelleri:** Lokal **MobileSAM-ONNX** (segmentasyon) ve **Depth Anything V2 Small** (derinlik ayrımı) modelleri zorunludur; ilk çalıştırmada otomatik indirilir.
 > - **İstemci:** `.NET 10` LTS MAUI (`SmartWarehouseApp/`).
@@ -122,7 +122,7 @@ Mobil istemci `SmartWarehouseApp/` klasöründe yer alır ve **.NET 10** hedefle
 Doğru milimetrik ölçüm için ArUco kartının fiziksel boyutu ve çekim açısı kritiktir:
 
 ### Kartı Yazdırma
-- Proje kökündeki **`aruco_marker_50mm.pdf`** (veya `aruco.docx`) dosyasını yazdırın.
+- **`assets/aruco/aruco_marker_50mm.pdf`** (veya `assets/aruco/aruco.docx`) dosyasını yazdırın.
 - Yazdırma ayarlarında ölçek mutlaka **%100 (Gerçek Boyut / Actual Size — "Sayfaya Sığdır" kapalı)** olmalıdır.
 - Çıktı aldıktan sonra **siyah dış karenin tam `50.0 × 50.0 mm`** (5 × 5 cm) olduğunu cetvelle doğrulayın. Etrafındaki 10 mm beyaz boşluk (*quiet zone*) kesilmemelidir.
 
@@ -174,17 +174,22 @@ Doğru milimetrik ölçüm için ArUco kartının fiziksel boyutu ve çekim aç�
 
 ```text
 2_Backend_FastAPI/
-├── baslat.bat                      # Windows tek tıkla hızlı başlatıcı
-├── .env.example                    # MSSQL ve sunucu ortam değişkeni şablonu
-├── backend_service.py              # Uvicorn giriş noktası
-├── database_schema.sql             # MSSQL (T-SQL) tablo, görünüm ve saklı yordamlar
-├── aruco_marker_50mm.pdf           # Baskıya hazır 50x50 mm ArUco referans kartı
-├── PROJE_MIMARISI_VE_KURULUM.md    # Detaylı teknik mimari ve tüm REST API listesi
-├── app/                            # FastAPI çekirdek (core, db, routers, schemas, services)
-├── alembic/                        # MSSQL şema migrasyonları
-├── tools/                          # launcher, seed_db, check_db, download_mobilesam, generate_labels
-├── tests/                          # Pytest birim ve MSSQL/API entegrasyon testleri
-└── SmartWarehouseApp/              # .NET 10 MAUI mobil/masaüstü istemci
+├── baslat.bat                        # Windows tek tıkla hızlı başlatıcı
+├── backend_service.py                # FastAPI / Uvicorn giriş noktası
+├── requirements.txt                  # Python bağımlılıkları
+├── alembic.ini                       # Alembic migration yapılandırması
+├── .env.example                      # MSSQL ve sunucu ortam değişkeni şablonu
+├── README.md                         # Ana proje kılavuzu
+├── app/                              # FastAPI çekirdek (core, db, routers, schemas, services)
+├── alembic/                          # MSSQL şema migrasyonları
+├── database/                         # database_schema.sql (T-SQL tablo, görünüm ve saklı yordamlar)
+├── docs/                             # PROJE_MIMARISI_VE_KURULUM.md (detaylı mimari ve API rehberi)
+├── assets/
+│   ├── aruco/                        # Baskıya hazır 50x50 mm ArUco (PDF, DOCX, PNG)
+│   └── samples/                      # Örnek test görselleri (üst/yan ve barkod)
+├── tools/                            # launcher, seed_db, check_db, download_mobilesam, generate_labels
+├── tests/                            # Pytest birim ve MSSQL/API entegrasyon testleri
+└── SmartWarehouseApp/                # .NET 10 MAUI mobil/masaüstü istemci
 ```
 
 ### Faydalı Komutlar
@@ -200,4 +205,4 @@ Doğru milimetrik ölçüm için ArUco kartının fiziksel boyutu ve çekim aç�
 .venv\Scripts\python.exe -m tools.generate_labels
 ```
 
-Tüm REST API uç noktaları, 3D Bin Packing detayları ve teknik mimari açıklamaları için [PROJE_MIMARISI_VE_KURULUM.md](PROJE_MIMARISI_VE_KURULUM.md) dosyasına bakabilirsiniz.
+Tüm REST API uç noktaları, 3D Bin Packing detayları ve teknik mimari açıklamaları için [docs/PROJE_MIMARISI_VE_KURULUM.md](docs/PROJE_MIMARISI_VE_KURULUM.md) dosyasına bakabilirsiniz.
